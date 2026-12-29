@@ -195,7 +195,8 @@ pub fn palette_for(is_dark: bool) -> Palette {
 }
 
 /// Semantic RGB accent color used identically across the taskbar strip,
-/// hover overlay, and dashboard. Uses BatteryHub dark/light brand shades.
+/// hover overlay, and dashboard. Follows BatteryHub's exact status hierarchy:
+/// Offline -> Low Red -> Charging Sky Blue -> Full Emerald -> Warning Amber (<=30%) -> Brand/Healthy.
 pub fn resolve_accent_rgb(
     kind: DeviceKind,
     reading: DeviceReading,
@@ -206,25 +207,30 @@ pub fn resolve_accent_rgb(
     if !prefs.enabled || !(reading.conn is .Connected) || reading.percent < 0 {
         return 0x64748B
     }
-    if settings.auto_low_red && reading.percent < 20 && !reading.charging {
-        return 0xF02030
+    // Critical / Low (< 20% or below configured threshold while not charging)
+    if !reading.charging && settings.auto_low_red && (reading.percent < 20 || reading.percent < clamp_threshold(prefs.threshold_pct)) {
+        return if is_dark { 0xF87171 } else { 0xEF4444 }
     }
-    if settings.auto_low_red && reading.percent < clamp_threshold(prefs.threshold_pct) && !reading.charging {
-        return 0xF02030
+    // Full charge while plugged in -> emerald green (BatteryHub goodF)
+    if reading.full || (reading.charging && reading.percent >= 100) {
+        return if is_dark { 0x34D399 } else { 0x10B981 }
     }
+    // Active charging -> unmistakable sky blue (BatteryHub skyF), even with Brand Colors on
+    if reading.charging {
+        return if is_dark { 0x38BDF8 } else { 0x0EA5E9 }
+    }
+    // Warning band (<= 30%) -> amber (BatteryHub warnF)
+    if reading.percent <= 30 {
+        return if is_dark { 0xFBBF24 } else { 0xF59E0B }
+    }
+    // Healthy discharging -> official brand shade, custom color, or emerald
     if settings.brand_colors {
         return device_brand_rgb_for_mode(kind, is_dark)
     }
     if prefs.custom_color_code != 0 {
         return color_preset_rgb(color_preset_from_code(prefs.custom_color_code))
     }
-    if reading.full || reading.percent >= 100 {
-        return 0x35D88B
-    }
-    if reading.charging {
-        return 0x00C2D1
-    }
-    color_preset_rgb(color_preset_from_code(settings.theme_accent_code))
+    if is_dark { 0x34D399 } else { 0x10B981 }
 }
 
 pub fn resolve_icon_fg_rgb(

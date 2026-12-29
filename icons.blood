@@ -77,6 +77,20 @@ fn draw_device_glyph(mut ctx: ui.canvas.Ctx, kind: DeviceKind, cx: f32, cy: f32,
     }
 }
 
+/// Draws a clean, symmetric 2-triangle classic lightning bolt without center crease artifacts.
+fn draw_lightning_bolt(mut ctx: ui.canvas.Ctx, cx: f32, cy: f32, r: f32, ink: ui.Color) {
+    // Upper wedge: top tip -> mid-left -> center-right waist
+    let a = ui.canvas.Pt.new(cx + r * 0.14, cy - r * 0.56)
+    let b = ui.canvas.Pt.new(cx - r * 0.36, cy + r * 0.08)
+    let c = ui.canvas.Pt.new(cx + r * 0.08, cy + r * 0.08)
+    // Lower wedge: bottom tip -> mid-right -> center-left waist
+    let d = ui.canvas.Pt.new(cx - r * 0.14, cy + r * 0.56)
+    let e = ui.canvas.Pt.new(cx + r * 0.36, cy - r * 0.08)
+    let f = ui.canvas.Pt.new(cx - r * 0.08, cy - r * 0.08)
+    ctx.tri_solid(a, b, c, ink, 0)
+    ctx.tri_solid(d, e, f, ink, 0)
+}
+
 /// Renders the app's signature logo: dark badge, crisp power ring arc in
 /// `pal.accent_ui`, and centered charge bolt silhouette.
 pub fn paint_app_logo(mut ctx: ui.canvas.Ctx, pal: Palette) {
@@ -88,19 +102,10 @@ pub fn paint_app_logo(mut ctx: ui.canvas.Ctx, pal: Palette) {
     let center = ui.canvas.Pt.new(cx, cy)
 
     ctx.ring(center, r, 0.0, TAU, 1.0, ui.canvas.StrokeStyle { width: 3.4, ink: pal.track })
-    ctx.ring(center, r, -1.047, -1.047 + 5.06, 1.0, ui.canvas.StrokeStyle { width: 3.6, ink: pal.accent_ui })
+    // Symmetric 60° top gap centered at 12 o'clock (-PI/2)
+    ctx.ring(center, r, -1.0472, -1.0472 + 5.2360, 1.0, ui.canvas.StrokeStyle { width: 3.6, ink: pal.accent_ui })
 
-    // Stylized charge bolt
-    let p0 = ui.canvas.Pt.new(cx + r * 0.16, cy - r * 0.56)
-    let p1 = ui.canvas.Pt.new(cx - r * 0.34, cy + r * 0.06)
-    let p2 = ui.canvas.Pt.new(cx + r * 0.04, cy + r * 0.06)
-    let p3 = ui.canvas.Pt.new(cx - r * 0.16, cy + r * 0.58)
-    let p4 = ui.canvas.Pt.new(cx + r * 0.34, cy - r * 0.06)
-    let p5 = ui.canvas.Pt.new(cx - r * 0.04, cy - r * 0.06)
-    ctx.tri_solid(p0, p1, p2, pal.text_primary, 0)
-    ctx.tri_solid(p2, p3, p4, pal.text_primary, 0)
-    ctx.tri_solid(p0, p2, p4, pal.text_primary, 0)
-    ctx.tri_solid(p0, p5, p1, pal.text_primary, 0)
+    draw_lightning_bolt(mut ctx, cx, cy, r, pal.text_primary)
 }
 
 /// Renders the device indicator inside Blood's GPU canvas matching the user's
@@ -135,6 +140,18 @@ pub fn paint_device_indicator(
             }
             let ico_ink = if kind is .Keyboard { fg } else { accent }
             draw_device_glyph(mut ctx, kind, cx, cy, r / 26.0, ico_ink, accent)
+            if reading.charging {
+                let bx = cx + r * 0.72
+                let by = cy - r * 0.70
+                let br = r * 0.28
+                let badge_ink = if reading.full || reading.percent >= 100 {
+                    ui.Color.srgb(52, 211, 153, 1.0)
+                } else {
+                    ui.Color.srgb(56, 189, 248, 1.0)
+                }
+                ctx.ring(ui.canvas.Pt.new(bx, by), br * 0.52, 0.0, TAU, 1.0, ui.canvas.StrokeStyle { width: br * 1.05, ink: badge_ink })
+                draw_lightning_bolt(mut ctx, bx, by, br, ui.Color.srgb(11, 15, 23, 1.0))
+            }
         }
         .Bar => {
             draw_device_glyph(mut ctx, kind, cx, cy - h * 0.12, 0.92, fg, accent)

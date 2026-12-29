@@ -140,6 +140,10 @@ static int32_t  g_strip_corner_radius = 8;
 static int32_t  g_strip_flags         = 0;        // bit0=backing, bit1=bar_under_pct, bit2=glow, bit3=locked
 static RECT     g_last_tb_rect        = { 0, 0, 0, 0 };
 static RECT     g_last_nt_rect        = { 0, 0, 0, 0 };
+static UINT     g_msg_taskbar_created = 0;
+static uint32_t g_zorder_tick         = 0;
+static UINT     g_last_strip_dpi      = 0;
+static uint64_t g_game_last_sig       = 0;
 static int32_t  g_drag_active         = 0;
 static int32_t  g_drag_start_x        = 0;
 static int32_t  g_drag_start_off      = 0;
@@ -153,6 +157,7 @@ static uint32_t g_strip_shadow_rgb    = 0x080607;
 static uint32_t g_strip_text_rgb      = 0xF5ECEF;
 static uint32_t g_strip_track_rgb     = 0x3F4148;
 static int32_t  g_anchor_added        = 0;
+static int32_t  g_last_fallback_mode  = -1;
 
 // Inline CoreAudio GUIDs (avoids linking uuid.lib)
 static const CLSID BM_CLSID_MMDeviceEnumerator = {
@@ -1070,6 +1075,8 @@ static int get_icon_rect(int32_t dev_id, RECT *out_rc) {
 static void sync_tray_fallback_mode(void) {
     if (!g_tray_hwnd) return;
     int strip_on = g_strip_active;
+    if (strip_on == g_last_fallback_mode) return;
+    g_last_fallback_mode = strip_on;
 
     if (strip_on) {
         // Icon is on the taskbar strip — remove ALL duplicate per-device tray icons!
@@ -1315,6 +1322,12 @@ static LRESULT CALLBACK strip_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
     if (msg == WM_MOUSEACTIVATE) {
         return MA_NOACTIVATE;
     }
+    if (msg == WM_DPICHANGED) {
+        g_strip_dirty = 1;
+        g_last_strip_dpi = 0;
+        render_taskbar_strip();
+        return 0;
+    }
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
@@ -1490,19 +1503,106 @@ static void shade_detailed_device_sdf(
     }
 }
 
+// Ensures Per-Monitor DPI v2 awareness so Windows never bitmap-stretches/blurs
+// our layered taskbar strip on 125%/150% displays or after monitor/wake changes.
+static void enable_dpi_aware_process(void) {
+    HMODULE u32 = GetModuleHandleW(L"user32.dll");
+    if (!u32) return;
+    typedef BOOL (WINAPI *SetProcDpiCtxFn)(HANDLE);
+    SetProcDpiCtxFn pSet = (SetProcDpiCtxFn)(void *)GetProcAddress(u32, "SetProcessDpiAwarenessContext");
+    if (pSet) pSet((HANDLE)(intptr_t)-4); // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
+}
+
+static void enable_dpi_aware_thread(void) {
+    HMODULE u32 = GetModuleHandleW(L"user32.dll");
+    if (!u32) return;
+    typedef HANDLE (WINAPI *SetThrDpiCtxFn)(HANDLE);
+    SetThrDpiCtxFn pSet = (SetThrDpiCtxFn)(void *)GetProcAddress(u32, "SetThreadDpiAwarenessContext");
+    if (pSet) pSet((HANDLE)(intptr_t)-4); // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
+}
+
+static UINT get_hwnd_dpi_safe(HWND hw) {
+    HMODULE u32 = GetModuleHandleW(L"user32.dll");
+    if (u32) {
+        typedef UINT (WINAPI *GetDpiForWinFn)(HWND);
+        GetDpiForWinFn p = (GetDpiForWinFn)(void *)GetProcAddress(u32, "GetDpiForWindow");
+        if (p && hw) {
+            UINT d = p(hw);
+            if (d >= 96) return d;
+        }
+    }
+    return 96;
+}
+
+static void draw_status_badge_sdf(
+    uint32_t *bits, int buf_w, int buf_h,
+    int cx, int cy, int diam,
+    int chg, int pct
+) {
+    if (!chg) return;
+    int is_full = (pct >= 100);
+    // Crisp BatteryHub corner badge (top-right of icon):
+    // Sky-blue lightning bolt while charging, emerald checkmark when full!
+    float r_badge = (float)diam * 0.165f;
+    if (r_badge < 4.5f) r_badge = 4.5f;
+    float bx = (float)cx + (float)diam * 0.31f;
+    float by = (float)cy - (float)diam * 0.30f;
+    uint32_t col = is_full ? 0x34D399u : 0x38BDF8u;
+
+    int x0 = (int)(bx - r_badge - 2.0f); if (x0 < 0) x0 = 0;
+    int x1 = (int)(bx + r_badge + 2.0f); if (x1 >= buf_w) x1 = buf_w - 1;
+    int y0 = (int)(by - r_badge - 2.0f); if (y0 < 0) y0 = 0;
+    int y1 = (int)(by + r_badge + 2.0f); if (y1 >= buf_h) y1 = buf_h - 1;
+
+    float inv_r = 1.0f / r_badge;
+    float aa = 0.65f * inv_r;
+
+    for (int y = y0; y <= y1; y++) {
+        for (int x = x0; x <= x1; x++) {
+            float nx = ((float)x + 0.5f - bx) * inv_r;
+            float ny = ((float)y + 0.5f - by) * inv_r;
+            float d_disc = sdf_circle(nx, ny, 0.96f);
+            if (d_disc > 1.2f * aa) continue;
+            uint32_t *px = &bits[y * buf_w + x];
+            // Dark rim for high contrast on any ring color or wallpaper
+            blend_premul(px, 0x111318u, sdf_clamp01((aa - d_disc) / (2.0f * aa)) * 0.95f);
+            // Colored inner disc
+            float d_in = sdf_circle(nx, ny, 0.78f);
+            blend_premul(px, col, sdf_clamp01((aa - d_in) / (2.0f * aa)));
+
+            // White crisp glyph inside badge: checkmark when full, lightning bolt while charging
+            float d_gl;
+            if (is_full) {
+                float s1 = sdf_segment(nx, ny, -0.34f, 0.04f, -0.08f, 0.30f) - 0.14f;
+                float s2 = sdf_segment(nx, ny, -0.08f, 0.30f,  0.38f, -0.26f) - 0.14f;
+                d_gl = sdf_min(s1, s2);
+            } else {
+                float s1 = sdf_segment(nx, ny,  0.14f, -0.44f, -0.24f,  0.04f) - 0.11f;
+                float s2 = sdf_segment(nx, ny, -0.24f,  0.04f,  0.24f,  0.00f) - 0.10f;
+                float s3 = sdf_segment(nx, ny,  0.24f,  0.00f, -0.14f,  0.46f) - 0.11f;
+                d_gl = sdf_min(sdf_min(s1, s2), s3);
+            }
+            blend_premul(px, 0x0B0F17u, sdf_clamp01((aa - d_gl) / (2.0f * aa)));
+        }
+    }
+}
+
 static void draw_smooth_tile_sdf(
     uint32_t *bits, int buf_w, int buf_h,
     int cx, int cy, int diam,
-    int dev_id, int pct, int style, int icon_style,
+    int dev_id, int pct, int chg, int style, int icon_style,
     uint32_t accent_rgb, uint32_t icon_rgb, uint32_t track_rgb, int hovered, int glow_on
 ) {
     float inv_d = 1.0f / (float)diam;
-    float aa = 0.90f * inv_d;
+    // Tighter AA feather paired with 2x2 SSAA keeps small icons razor-sharp!
+    float aa = 0.55f * inv_d;
     float R = 0.425f;
-    float rw = (icon_style == 1) ? 0.058f : 0.044f; // New = bolder ring, Modern = sleek ring
+    float rw = (icon_style == 1) ? 0.058f : 0.046f; // New = bolder ring, Modern = crisp ring
     float sweep = (pct >= 100) ? 6.2831853f :
                   (pct <= 0)   ? 0.0f :
                                  (6.2831853f * (float)pct / 100.0f);
+    float cap_sx = __builtin_sinf(sweep) * R;
+    float cap_cy = -__builtin_cosf(sweep) * R;
     const float PI = 3.14159265f;
 
     int pad = glow_on ? 7 : 2;
@@ -1510,23 +1610,30 @@ static void draw_smooth_tile_sdf(
     int x1 = cx + diam / 2 + pad; if (x1 > buf_w) x1 = buf_w;
     int y0 = cy - diam / 2 - pad; if (y0 < 0) y0 = 0;
     int y1 = cy + diam / 2 + pad; if (y1 > buf_h) y1 = buf_h;
+    float r_skip_sq = (R + rw + (hovered ? 0.05f : 0.03f));
+    r_skip_sq *= r_skip_sq;
 
     for (int y = y0; y < y1; y++) {
+        float gy = ((float)(y - cy) + 0.5f) * inv_d;
         for (int x = x0; x < x1; x++) {
+            float gx = ((float)(x - cx) + 0.5f) * inv_d;
+            float dist_sq = gx * gx + gy * gy;
             uint32_t *px = &bits[y * buf_w + x];
+
             // Soft radial SDF glow halo (global or per-device)
             if (glow_on) {
-                float gx = ((float)(x - cx) + 0.5f) * inv_d;
-                float gy = ((float)(y - cy) + 0.5f) * inv_d;
-                float dist_c = __builtin_sqrtf(gx * gx + gy * gy);
+                float dist_c = __builtin_sqrtf(dist_sq);
                 float gr = (style == STYLE_RING) ? (R + rw) : 0.34f;
                 float gd = sdf_abs(dist_c - gr);
                 if (dist_c > gr - 0.08f && dist_c < gr + 0.20f) {
                     float t = 1.0f - sdf_clamp01(gd / 0.19f);
-                    blend_premul(px, accent_rgb, t * t * 0.32f);
+                    blend_premul(px, accent_rgb, t * t * 0.30f);
                 }
             }
-            // 2x2 sub-pixel supersampling for glass-smooth circles & keycaps!
+            // Fast-reject exterior pixels in Ring mode to cut SDF work ~50%
+            if (style == STYLE_RING && dist_sq > r_skip_sq) continue;
+
+            // 2x2 sub-pixel supersampling for glass-smooth, crisp circles & keycaps!
             uint32_t sum_a = 0, sum_r = 0, sum_g = 0, sum_b = 0;
             for (int sy = 0; sy < 2; sy++) {
                 float ny = ((float)(y - cy) + 0.25f + 0.5f * (float)sy) * inv_d;
@@ -1551,15 +1658,12 @@ static void draw_smooth_tile_sdf(
                             blend_premul(&sp, accent_rgb, sdf_clamp01((aa - d_fl) / (2.0f * aa)));
                         }
                     } else if (style == STYLE_PERCENT) {
-                        // Just the crisp detailed device silhouette inside this slot!
                         shade_detailed_device_sdf(nx * 1.05f, ny * 1.05f, dev_id, inv_d * 1.05f, icon_rgb, accent_rgb, &sp);
                     } else {
-                        // Razor-sharp circular track ring
                         float d_ring = sdf_abs(sdf_circle(nx, ny, R)) - rw;
                         float a_tr = sdf_clamp01((aa - d_ring) / (2.0f * aa));
                         blend_premul(&sp, track_rgb, a_tr);
 
-                        // Razor-sharp round-capped battery arc clockwise from 12 o'clock
                         if (pct > 0) {
                             float a_arc = 0.0f;
                             if (pct >= 100) {
@@ -1570,16 +1674,13 @@ static void draw_smooth_tile_sdf(
                                 if (ang <= sweep) {
                                     a_arc = a_tr;
                                 } else {
-                                    float cs = __builtin_sinf(sweep) * R;
-                                    float cc = -__builtin_cosf(sweep) * R;
-                                    float d_cap = sdf_min(sdf_circle(nx, ny + R, rw), sdf_circle(nx - cs, ny - cc, rw));
+                                    float d_cap = sdf_min(sdf_circle(nx, ny + R, rw), sdf_circle(nx - cap_sx, ny - cap_cy, rw));
                                     a_arc = sdf_clamp01((aa - d_cap) / (2.0f * aa));
                                 }
                             }
                             blend_premul(&sp, accent_rgb, a_arc);
                         }
 
-                        // Our exact detailed hardware icon centered inside the smooth ring!
                         shade_detailed_device_sdf(nx, ny, dev_id, inv_d, icon_rgb, accent_rgb, &sp);
                     }
 
@@ -1590,11 +1691,10 @@ static void draw_smooth_tile_sdf(
                 }
             }
             if (sum_a > 0) {
-                uint32_t out_a = sum_a / 4u;
-                uint32_t out_r = sum_r / 4u;
-                uint32_t out_g = sum_g / 4u;
-                uint32_t out_b = sum_b / 4u;
-                // Alpha-over onto any existing background (e.g. Old-style framed tile or glow)
+                uint32_t out_a = sum_a >> 2;
+                uint32_t out_r = sum_r >> 2;
+                uint32_t out_g = sum_g >> 2;
+                uint32_t out_b = sum_b >> 2;
                 float sa = (float)out_a / 255.0f;
                 uint32_t d = *px;
                 float da = (float)((d >> 24) & 0xFFu) / 255.0f;
@@ -1610,6 +1710,9 @@ static void draw_smooth_tile_sdf(
             }
         }
     }
+
+    // Crisp charging bolt (sky blue) or full checkmark (emerald) badge overlay!
+    draw_status_badge_sdf(bits, buf_w, buf_h, cx, cy, diam, chg, pct);
 }
 
 static void render_taskbar_strip(void) {
@@ -1789,12 +1892,12 @@ static void render_taskbar_strip(void) {
         }
 
         if (active_style == STYLE_PERCENT) {
-            // Crisp SDF detailed hardware logo + smooth anti-aliased percentage numeral
+            // Crisp SDF detailed hardware logo + 2x supersampled percentage numeral
             int ico_cx = x0 + tile_h / 2 + 1;
             draw_smooth_tile_sdf(
                 bits, total_w, h,
                 ico_cx, tile_cy, tile_h - 1,
-                id, pct[id], STYLE_PERCENT, icon_style,
+                id, pct[id], chg[id], STYLE_PERCENT, icon_style,
                 acc[id], fg[id], track_u, g_strip_hover_dev == id, glow[id]
             );
 
@@ -1807,40 +1910,46 @@ static void render_taskbar_strip(void) {
             int tw = x1 - tx0 - 2;
             int show_bar = (sflags & 2) != 0;
             if (tw > 8) {
+                // 2x supersampled text rendering eliminates blurry numerals on transparent strips
+                int tw2 = tw * 2, h2 = h * 2;
                 HDC tdc = CreateCompatibleDC(screen);
                 BITMAPINFO tbmi;
                 memset(&tbmi, 0, sizeof(tbmi));
                 tbmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-                tbmi.bmiHeader.biWidth = tw;
-                tbmi.bmiHeader.biHeight = -h;
+                tbmi.bmiHeader.biWidth = tw2;
+                tbmi.bmiHeader.biHeight = -h2;
                 tbmi.bmiHeader.biPlanes = 1;
                 tbmi.bmiHeader.biBitCount = 32;
                 tbmi.bmiHeader.biCompression = BI_RGB;
                 uint32_t *tbits = NULL;
                 HBITMAP tbmp = CreateDIBSection(tdc, &tbmi, DIB_RGB_COLORS, (void **)&tbits, NULL, 0);
                 HBITMAP told = (HBITMAP)SelectObject(tdc, tbmp);
-                memset(tbits, 0, (size_t)(tw * h * 4));
+                memset(tbits, 0, (size_t)(tw2 * h2 * 4));
 
                 int fh = (tile_h >= 46) ? 17 : (tile_h >= 34 ? 14 : 12);
                 HFONT font = CreateFontW(
-                    -fh, 0, 0, 0, FW_EXTRABOLD, FALSE, FALSE, FALSE,
+                    -(fh * 2), 0, 0, 0, FW_EXTRABOLD, FALSE, FALSE, FALSE,
                     DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
                     ANTIALIASED_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI"
                 );
                 HGDIOBJ of = SelectObject(tdc, font);
                 SetBkMode(tdc, TRANSPARENT);
                 SetTextColor(tdc, RGB(255, 255, 255));
-                RECT tr = { 0, show_bar ? (y0 - 2) : y0, tw, show_bar ? (y1 - 6) : y1 };
+                RECT tr = { 0, (show_bar ? (y0 - 2) : y0) * 2, tw2, (show_bar ? (y1 - 6) : y1) * 2 };
                 DrawTextW(tdc, txt, -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
                 SelectObject(tdc, of);
                 DeleteObject(font);
 
                 uint32_t txt_u = (icon_style == 2) ? tx_u : fg[id];
-                if (pct[id] >= 0 && pct[id] < 20 && !chg[id]) txt_u = acc[id];
+                if (chg[id] && pct[id] < 100) txt_u = 0x38BDF8u;
+                else if (pct[id] >= 0 && pct[id] < 20 && !chg[id]) txt_u = acc[id];
                 for (int ty = 0; ty < h; ty++) {
+                    const uint32_t *r0 = &tbits[(ty * 2) * tw2];
+                    const uint32_t *r1 = &tbits[(ty * 2 + 1) * tw2];
                     for (int tx = 0; tx < tw; tx++) {
-                        uint32_t lum = tbits[ty * tw + tx] & 0xFFu;
-                        if (lum > 10) {
+                        uint32_t lum = ((r0[tx * 2] & 0xFFu) + (r0[tx * 2 + 1] & 0xFFu) +
+                                        (r1[tx * 2] & 0xFFu) + (r1[tx * 2 + 1] & 0xFFu)) >> 2;
+                        if (lum > 6) {
                             blend_premul(&bits[ty * total_w + (tx0 + tx)], txt_u, (float)lum / 255.0f);
                         }
                     }
@@ -1878,7 +1987,7 @@ static void render_taskbar_strip(void) {
             draw_smooth_tile_sdf(
                 bits, total_w, h,
                 (x0 + x1) / 2, tile_cy, tile_h,
-                id, pct[id], active_style, icon_style,
+                id, pct[id], chg[id], active_style, icon_style,
                 acc[id], fg[id], track_u, g_strip_hover_dev == id, glow[id]
             );
         }
@@ -1891,12 +2000,14 @@ static void render_taskbar_strip(void) {
     SIZE sz = { total_w, h };
     BLENDFUNCTION bf = { AC_SRC_OVER, 0, 255, AC_SRC_ALPHA };
     UpdateLayeredWindow(g_strip_hwnd, screen, &pt_dst, &sz, mem, &pt_src, 0, &bf, ULW_ALPHA);
-    SetWindowPos(g_strip_hwnd, HWND_TOPMOST, x, y, total_w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    // Keep position/size owned by UpdateLayeredWindow (SWP_NOMOVE|SWP_NOSIZE avoids DWM scale flicker/blur)
+    SetWindowPos(g_strip_hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
 
     g_last_strip_rect.left = x; g_last_strip_rect.top = y;
     g_last_strip_rect.right = x + total_w; g_last_strip_rect.bottom = y + h;
     g_last_tb_rect = r_tb;
     g_last_nt_rect = r_nt;
+    g_last_strip_dpi = get_hwnd_dpi_safe(tb);
     g_strip_dirty = 0;
     g_strip_active = 1;
     sync_tray_fallback_mode();
@@ -1907,24 +2018,63 @@ static void render_taskbar_strip(void) {
     ReleaseDC(NULL, screen);
 }
 
+// Walks Z-order above our strip in ~1us; returns 1 if Shell_TrayWnd rose above us.
+static int is_taskbar_above_strip(HWND tb) {
+    HWND w = GetWindow(g_strip_hwnd, GW_HWNDPREV);
+    int steps = 0;
+    while (w && steps < 64) {
+        if (w == tb) return 1;
+        w = GetWindow(w, GW_HWNDPREV);
+        steps++;
+    }
+    return 0;
+}
+
 static void update_strip_placement(void) {
     if (!g_strip_hwnd) return;
     HWND tb = FindWindowW(L"Shell_TrayWnd", NULL);
     HWND notify = tb ? FindWindowExW(tb, NULL, L"TrayNotifyWnd", NULL) : NULL;
-    if (!tb || !notify) {
-        ShowWindow(g_strip_hwnd, SW_HIDE);
+    if (!tb || !notify || !IsWindowVisible(tb)) {
+        if (IsWindowVisible(g_strip_hwnd)) ShowWindow(g_strip_hwnd, SW_HIDE);
         return;
     }
     RECT r_tb, r_nt;
     if (GetWindowRect(tb, &r_tb) && GetWindowRect(notify, &r_nt)) {
+        UINT cur_dpi = get_hwnd_dpi_safe(tb);
+        int dpi_changed = (g_last_strip_dpi != 0 && cur_dpi != g_last_strip_dpi);
         int moved = !EqualRect(&r_tb, &g_last_tb_rect) || !EqualRect(&r_nt, &g_last_nt_rect);
-        if (g_strip_dirty || moved) {
+        if (g_strip_dirty || moved || dpi_changed) {
             render_taskbar_strip();
+            return;
+        }
+        // Lightweight Z-order self-heal (zero redraw!): keeps strip visible even after
+        // clicking the taskbar, Start menu, or alt-tabbing out of fullscreen games!
+        if (g_strip_active) {
+            g_zorder_tick++;
+            if (!IsWindowVisible(g_strip_hwnd) || (g_zorder_tick % 4 == 0 && is_taskbar_above_strip(tb))) {
+                SetWindowPos(g_strip_hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            }
         }
     }
 }
 
 static LRESULT CALLBACK tray_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    // Explorer restart / display change / DPI change: re-render crisp & re-dock!
+    if (g_msg_taskbar_created != 0 && msg == g_msg_taskbar_created) {
+        g_strip_dirty = 1;
+        g_anchor_added = 0;
+        g_last_fallback_mode = -1;
+        memset(&g_last_tb_rect, 0, sizeof(g_last_tb_rect));
+        render_taskbar_strip();
+        return 0;
+    }
+    if (msg == WM_DISPLAYCHANGE || msg == WM_SETTINGCHANGE || msg == WM_DPICHANGED) {
+        g_strip_dirty = 1;
+        g_last_strip_dpi = 0;
+        render_taskbar_strip();
+        return 0;
+    }
+
     // Reorder icons & strip cleanly when requested
     if (msg == WM_APP + 299) {
         int32_t order[DEV_COUNT];
@@ -2144,6 +2294,8 @@ static LRESULT CALLBACK tray_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
 static DWORD WINAPI tray_thread_proc(LPVOID param) {
     (void)param;
+    enable_dpi_aware_thread();
+    g_msg_taskbar_created = RegisterWindowMessageW(L"TaskbarCreated");
     HINSTANCE hinst = GetModuleHandleW(NULL);
 
     WNDCLASSEXW wc;
@@ -2184,7 +2336,7 @@ static DWORD WINAPI tray_thread_proc(LPVOID param) {
     dbi.dbcc_classguid = GUID_DEVINTF_HID;
     g_dev_notify = RegisterDeviceNotificationW(g_tray_hwnd, &dbi, DEVICE_NOTIFY_WINDOW_HANDLE);
 
-    SetTimer(g_tray_hwnd, TIMER_HOVER_ID, 80, NULL);
+    SetTimer(g_tray_hwnd, TIMER_HOVER_ID, 100, NULL);
 
     // Register global hotkeys if enabled
     if (g_hotkeys_enabled) {
@@ -2225,6 +2377,7 @@ static DWORD WINAPI tray_thread_proc(LPVOID param) {
 
 int32_t bm_init(void) {
     if (InterlockedCompareExchange(&g_initialized, 1, 0) != 0) return 1;
+    enable_dpi_aware_process();
     InitializeCriticalSection(&g_lock);
     for (int i = 0; i < DEV_COUNT; i++) {
         memset(&g_slots[i], 0, sizeof(DevSlot));
@@ -2504,6 +2657,7 @@ void bm_update_game_overlay(
 ) {
     if (!g_game_hwnd) return;
     if (!enabled) {
+        g_game_last_sig = 0;
         ShowWindow(g_game_hwnd, SW_HIDE);
         return;
     }
@@ -2519,9 +2673,20 @@ void bm_update_game_overlay(
         show_ids[count++] = i;
     }
     if (count == 0) {
+        g_game_last_sig = 0;
         ShowWindow(g_game_hwnd, SW_HIDE);
         return;
     }
+
+    // Fast signature check avoids redundant Game Overlay layered window redraws
+    uint64_t sig = 1469598103934665603ULL;
+    #define HMIX(v) do { sig ^= (uint64_t)(uint32_t)(v); sig *= 1099511628211ULL; } while (0)
+    HMIX(corner); HMIX(opacity_pct); HMIX(low_only); HMIX(count);
+    HMIX(bg_rgb); HMIX(border_rgb); HMIX(text_rgb);
+    for (int i = 0; i < count; i++) { int id = show_ids[i]; HMIX(id); HMIX(pcts[id]); HMIX(chgs[id]); HMIX(accs[id]); }
+    #undef HMIX
+    if (sig == g_game_last_sig && IsWindowVisible(g_game_hwnd)) return;
+    g_game_last_sig = sig;
 
     const int W = 12 + count * 76;
     const int H = 40;
@@ -2558,7 +2723,7 @@ void bm_update_game_overlay(
     for (int i = 0; i < count; i++) {
         int id = show_ids[i];
         int ix = 10 + i * 76;
-        draw_smooth_tile_sdf(bits, W, H, ix + 15, H / 2, 26, id, pcts[id], STYLE_RING, 0, accs[id], accs[id], 0x45474Fu, 0, 0);
+        draw_smooth_tile_sdf(bits, W, H, ix + 15, H / 2, 26, id, pcts[id], chgs[id], STYLE_RING, 0, accs[id], accs[id], 0x45474Fu, 0, 0);
 
         wchar_t txt[10];
         swprintf_s(txt, 10, L"%d%%", pcts[id]);
@@ -2595,7 +2760,7 @@ void bm_update_game_overlay(
     SIZE sz = { W, H };
     BLENDFUNCTION bf = { AC_SRC_OVER, 0, alpha, AC_SRC_ALPHA };
     UpdateLayeredWindow(g_game_hwnd, screen, &pt_dst, &sz, mem, &pt_src, 0, &bf, ULW_ALPHA);
-    SetWindowPos(g_game_hwnd, HWND_TOPMOST, x, y, W, H, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    SetWindowPos(g_game_hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
 
     SelectObject(mem, old_bmp);
     DeleteObject(bmp);
