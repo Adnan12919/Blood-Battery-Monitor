@@ -1,0 +1,274 @@
+namespace battery_monitor
+
+pub struct Palette {
+    pub is_dark: bool
+    pub ui_theme: ui.tokens.Theme
+    pub bg: ui.Color
+    pub toolbar: ui.Color
+    pub surface: ui.Color
+    pub surface_subtle: ui.Color
+    pub border: ui.Color
+    pub shadow_slab: ui.Color
+    pub text_primary: ui.Color
+    pub text_secondary: ui.Color
+    pub text_muted: ui.Color
+    pub accent_ui: ui.Color
+    pub track: ui.Color
+    pub grid: ui.Color
+    pub danger: ui.Color
+    pub warn: ui.Color
+    pub healthy: ui.Color
+    pub charging: ui.Color
+    pub offline: ui.Color
+    // Packed 0xRRGGBB mirrors for zero-overhead taskbar strip theming
+    pub strip_bg_rgb: u32
+    pub strip_hover_rgb: u32
+    pub strip_border_rgb: u32
+    pub strip_shadow_rgb: u32
+    pub strip_text_rgb: u32
+    pub strip_track_rgb: u32
+}
+
+pub fn resolve_is_dark(mode: ThemeMode, win_is_light: bool) -> bool {
+    match mode {
+        .Dark => true
+        .Light => false
+        .System => !win_is_light
+    }
+}
+
+pub fn color_from_rgb_u32(rgb: u32) -> ui.Color {
+    let r = ((rgb >> 16) & 0xFF).to_u8()
+    let g = ((rgb >> 8) & 0xFF).to_u8()
+    let b = (rgb & 0xFF).to_u8()
+    ui.Color.srgb(r, g, b, 1.0)
+}
+
+fn make_palette(
+    is_dark: bool,
+    bg_rgb: u32,
+    toolbar_rgb: u32,
+    surface_rgb: u32,
+    subtle_rgb: u32,
+    border_rgb: u32,
+    shadow_rgb: u32,
+    text1_rgb: u32,
+    text2_rgb: u32,
+    muted_rgb: u32,
+    accent_rgb: u32,
+    track_rgb: u32,
+    grid_rgb: u32,
+    danger_rgb: u32,
+    warn_rgb: u32,
+    healthy_rgb: u32,
+    charging_rgb: u32,
+    offline_rgb: u32,
+) -> Palette {
+    Palette {
+        is_dark,
+        ui_theme: if is_dark { .Dark } else { .Light },
+        bg: color_from_rgb_u32(bg_rgb),
+        toolbar: color_from_rgb_u32(toolbar_rgb),
+        surface: color_from_rgb_u32(surface_rgb),
+        surface_subtle: color_from_rgb_u32(subtle_rgb),
+        border: color_from_rgb_u32(border_rgb),
+        shadow_slab: color_from_rgb_u32(shadow_rgb),
+        text_primary: color_from_rgb_u32(text1_rgb),
+        text_secondary: color_from_rgb_u32(text2_rgb),
+        text_muted: color_from_rgb_u32(muted_rgb),
+        accent_ui: color_from_rgb_u32(accent_rgb),
+        track: color_from_rgb_u32(track_rgb),
+        grid: color_from_rgb_u32(grid_rgb),
+        danger: color_from_rgb_u32(danger_rgb),
+        warn: color_from_rgb_u32(warn_rgb),
+        healthy: color_from_rgb_u32(healthy_rgb),
+        charging: color_from_rgb_u32(charging_rgb),
+        offline: color_from_rgb_u32(offline_rgb),
+        strip_bg_rgb: toolbar_rgb,
+        strip_hover_rgb: surface_rgb,
+        strip_border_rgb: border_rgb,
+        strip_shadow_rgb: shadow_rgb,
+        strip_text_rgb: text1_rgb,
+        strip_track_rgb: track_rgb,
+    }
+}
+
+/// Returns the active Neo-Brutalist palette for any ColorTheme + Dark/Light mode
+/// + user-selectable accent color.
+pub fn palette_for_settings(settings: PersistedSettings, win_is_light: bool) -> Palette {
+    let mode = match settings.theme_code {
+        1 => ThemeMode.Dark
+        2 => ThemeMode.Light
+        _ => ThemeMode.System
+    }
+    let is_dark = resolve_is_dark(mode, win_is_light)
+    let theme = color_theme_from_code(settings.color_theme_code)
+    let custom_acc = color_preset_rgb(color_preset_from_code(settings.theme_accent_code))
+
+    match theme {
+        .Blood => {
+            if is_dark {
+                make_palette(true,
+                    0x0E0B0D, 0x161114, 0x1E161A, 0x291E23, 0x3F2B32, 0x080607,
+                    0xF5ECEF, 0xCCB8BF, 0x9C838C, custom_acc, 0x2D2025, 0x34252B,
+                    0xFF4D6D, 0xF59E0B, 0x35D88B, 0x00C2D1, 0x8E7A82)
+            } else {
+                make_palette(false,
+                    0xFAF5F6, 0xF2E8EA, 0xFFFFFF, 0xEBDEE1, 0xC9AEB4, 0x3F2B32,
+                    0x26171C, 0x523740, 0x735660, custom_acc, 0xE2D1D5, 0xE8D8DC,
+                    0xBE123C, 0xC2410C, 0x15803D, 0x0284C7, 0x7F6A71)
+            }
+        }
+        .Gruvbox => {
+            if is_dark {
+                make_palette(true,
+                    0x1D2021, 0x282828, 0x32302F, 0x3C3836, 0x504945, 0x0E0F10,
+                    0xEBDBB2, 0xD4BE98, 0xA89984, custom_acc, 0x3C3836, 0x45403D,
+                    0xEA6962, 0xE78A4E, 0xA9B665, 0x7DAEA3, 0x928374)
+            } else {
+                make_palette(false,
+                    0xF9F5D7, 0xF2E5BC, 0xFFFDF0, 0xEBDBB2, 0x3C3836, 0x3C3836,
+                    0x282828, 0x504945, 0x665C54, custom_acc, 0xD5C4A1, 0xDCCEAE,
+                    0xC14A4A, 0xC35E0A, 0x6C782E, 0x45707A, 0x7C6F64)
+            }
+        }
+        .Nord => {
+            if is_dark {
+                make_palette(true,
+                    0x242933, 0x2E3440, 0x3B4252, 0x434C5E, 0x4C566A, 0x181C23,
+                    0xECEFF4, 0xD8DEE9, 0xA5B1C2, custom_acc, 0x434C5E, 0x4C566A,
+                    0xBF616A, 0xD08770, 0xA3BE8C, 0x88C0D0, 0x7B88A1)
+            } else {
+                make_palette(false,
+                    0xECEFF4, 0xE5E9F0, 0xFFFFFF, 0xD8DEE9, 0x3B4252, 0x2E3440,
+                    0x2E3440, 0x434C5E, 0x5A657A, custom_acc, 0xD8DEE9, 0xCDD5E2,
+                    0xB4434E, 0xC26A4E, 0x66844E, 0x3B8299, 0x6B768B)
+            }
+        }
+        .Catppuccin => {
+            if is_dark {
+                make_palette(true,
+                    0x181825, 0x1E1E2E, 0x313244, 0x45475A, 0x585B70, 0x11111B,
+                    0xCDD6F4, 0xBAC2DE, 0x9399B2, custom_acc, 0x45475A, 0x505368,
+                    0xF38BA8, 0xFAB387, 0xA6E3A1, 0x89DCEB, 0x7F849C)
+            } else {
+                make_palette(false,
+                    0xEFF1F5, 0xE6E9EF, 0xFFFFFF, 0xDCE0E8, 0x4C4F69, 0x4C4F69,
+                    0x4C4F69, 0x5C5F77, 0x6C6F85, custom_acc, 0xCCD0DA, 0xD5D9E2,
+                    0xD20F39, 0xFE640B, 0x40A02B, 0x04A5E5, 0x8C8FA1)
+            }
+        }
+        .TokyoNight => {
+            if is_dark {
+                make_palette(true,
+                    0x16161E, 0x1A1B26, 0x24283B, 0x2F354D, 0x414868, 0x0E0F14,
+                    0xC0CAF5, 0xA9B1D6, 0x7F89AE, custom_acc, 0x2F354D, 0x3B4261,
+                    0xF7768E, 0xFF9E64, 0x9ECE6A, 0x7DCFFF, 0x687296)
+            } else {
+                make_palette(false,
+                    0xE1E2E7, 0xD5D6DB, 0xF5F6F9, 0xCBCCD1, 0x343B58, 0x343B58,
+                    0x343B58, 0x4C505E, 0x616575, custom_acc, 0xC4C8DA, 0xCFD2DF,
+                    0x8C4351, 0x965027, 0x485E30, 0x0F4B6E, 0x73788A)
+            }
+        }
+        .RosePine => {
+            if is_dark {
+                make_palette(true,
+                    0x191724, 0x1F1D2E, 0x26233A, 0x393552, 0x524F67, 0x0F0E17,
+                    0xE0DEF4, 0xC4C0E0, 0x908CAA, custom_acc, 0x403D52, 0x4A4660,
+                    0xEB6F92, 0xF6C177, 0x9CCFD8, 0x31748F, 0x6E6A86)
+            } else {
+                make_palette(false,
+                    0xFAF4ED, 0xF2E9E1, 0xFFFAF3, 0xE6DDD6, 0x575279, 0x575279,
+                    0x575279, 0x6E6A86, 0x797593, custom_acc, 0xDFDAD9, 0xE7E1DF,
+                    0xB4637A, 0xEA9D34, 0x56949F, 0x286983, 0x9893A5)
+            }
+        }
+    }
+}
+
+pub fn palette_for(is_dark: bool) -> Palette {
+    let s = PersistedSettings {
+        theme_code: if is_dark { 1 } else { 2 },
+    }
+    palette_for_settings(s, !is_dark)
+}
+
+/// Semantic RGB accent color used identically across the taskbar strip,
+/// hover overlay, and dashboard. Uses BatteryHub dark/light brand shades.
+pub fn resolve_accent_rgb(
+    kind: DeviceKind,
+    reading: DeviceReading,
+    prefs: DevicePrefs,
+    settings: PersistedSettings,
+    is_dark: bool,
+) -> u32 {
+    if !prefs.enabled || !(reading.conn is .Connected) || reading.percent < 0 {
+        return 0x64748B
+    }
+    if settings.auto_low_red && reading.percent < 20 && !reading.charging {
+        return 0xF02030
+    }
+    if settings.auto_low_red && reading.percent < clamp_threshold(prefs.threshold_pct) && !reading.charging {
+        return 0xF02030
+    }
+    if settings.brand_colors {
+        return device_brand_rgb_for_mode(kind, is_dark)
+    }
+    if prefs.custom_color_code != 0 {
+        return color_preset_rgb(color_preset_from_code(prefs.custom_color_code))
+    }
+    if reading.full || reading.percent >= 100 {
+        return 0x35D88B
+    }
+    if reading.charging {
+        return 0x00C2D1
+    }
+    color_preset_rgb(color_preset_from_code(settings.theme_accent_code))
+}
+
+pub fn resolve_icon_fg_rgb(
+    kind: DeviceKind,
+    reading: DeviceReading,
+    prefs: DevicePrefs,
+    settings: PersistedSettings,
+    is_dark: bool,
+) -> u32 {
+    let acc = resolve_accent_rgb(kind, reading, prefs, settings, is_dark)
+    // Per-device icon color ALWAYS wins when explicitly picked!
+    if prefs.icon_color_code != 0 {
+        return icon_color_mode_rgb(prefs.icon_color_code, acc)
+    }
+    if settings.icon_color_mode_code != 0 {
+        return icon_color_mode_rgb(settings.icon_color_mode_code, acc)
+    }
+    if !settings.brand_colors && prefs.custom_color_code != 0 {
+        return color_preset_rgb(color_preset_from_code(prefs.custom_color_code))
+    }
+    // Match Ring default: Headphones & Mouse echo ring accent; Keyboard stays high-contrast
+    if kind is .Keyboard {
+        if is_dark { 0xF5F6F8 } else { 0x1E293B }
+    } else {
+        acc
+    }
+}
+
+pub fn status_badge_tone(reading: DeviceReading, threshold_pct: i32) -> ui.kit.BadgeTone {
+    match reading.conn {
+        .Pending => .Neutral
+        .Disabled => .Neutral
+        .Disconnected => .Neutral
+        .Unavailable => .Warn
+        .Connected => {
+            if reading.full {
+                .Ok
+            } else if reading.charging {
+                .Accent
+            } else if reading.percent < threshold_pct || reading.percent < 20 {
+                .Danger
+            } else {
+                .Ok
+            }
+        }
+    }
+}

@@ -1,0 +1,210 @@
+namespace battery_monitor
+
+/// Decodes a raw 20-byte HyperX Cloud Stinger 2 Wireless response frame
+/// (`03F0:0D93`, vendor page `0xFF90`, usage `0x0303`, cmd `0x06 0xFF 0xBB 0x02`).
+/// Charging response byte from cmd `0x03` is optionally stored in `rx[18]`
+/// with sentinel `rx[19] == 0xA1`.
+pub fn decode_hyperx_frame(rx: [u8], len: i32, timestamp_s: i64) -> DeviceReading {
+    if len < 8 || rx.len() < 8 {
+        return DeviceReading { conn: .Unavailable, timestamp_s }
+    }
+    if rx[0] != 0x06 || rx[1] != 0xFF || rx[2] != 0xBB {
+        return DeviceReading { conn: .Unavailable, timestamp_s }
+    }
+
+    let mv = (rx[5].to_u32() << 8) | rx[6].to_u32()
+    let pct_raw = rx[7].to_i32()
+    if pct_raw == 0 && mv == 0 {
+        return DeviceReading { conn: .Disconnected, timestamp_s }
+    }
+    if pct_raw < 0 || pct_raw > 100 {
+        return DeviceReading { conn: .Unavailable, timestamp_s }
+    }
+
+    let has_chg = rx.len() >= 20 && rx[19] == 0xA1
+    let charging = has_chg && rx[18] != 0
+    let full = charging && pct_raw >= 100
+
+    DeviceReading {
+        conn: .Connected,
+        transport: .UsbHid,
+        percent: pct_raw,
+        charging,
+        full,
+        voltage_mv: mv,
+        timestamp_s,
+    }
+}
+
+/// Decodes a raw Logitech HID++ 2.0 response frame (`046D:C53F`, vendor page
+/// `0xFF00`, usage `0x0002`, long report `0x11`).
+/// Feature ID tag (`0x1000` Battery Status or `0x1004` Unified Battery) is
+/// passed in `rx[18..19]` little-endian when present.
+pub fn decode_logitech_frame(rx: [u8], len: i32, timestamp_s: i64) -> DeviceReading {
+    if len < 7 || rx.len() < 7 {
+        return DeviceReading { conn: .Unavailable, timestamp_s }
+    }
+    if rx[0] != 0x11 {
+        return DeviceReading { conn: .Unavailable, timestamp_s }
+    }
+    // HID++ error reply
+    if rx[2] == 0xFF || rx[2] == 0x8F {
+        return DeviceReading { conn: .Unavailable, timestamp_s }
+    }
+
+    let pct_raw = rx[4].to_i32()
+    if pct_raw < 0 || pct_raw > 100 {
+        return DeviceReading { conn: .Unavailable, timestamp_s }
+    }
+
+    let status = rx[6].to_i32()
+    let charging = status == 1 || status == 2 || status == 3 || status == 4 || status == 6
+    let full = status == 4 || status == 5 || (charging && pct_raw >= 100)
+
+    DeviceReading {
+        conn: .Connected,
+        transport: .UsbHid,
+        percent: pct_raw,
+        charging,
+        full,
+        voltage_mv: 0,
+        timestamp_s,
+    }
+}
+
+/// Decodes a raw AULA F75 2.4 GHz receiver response frame (`3554:FA09`, vendor
+/// page `0xFF02`, usage `0x0002`, report `0x13 0x4A`).
+/// Validates header, status flag (`rx[2] == 0x01`), range (`0..=100`), and
+/// optional additive checksum byte at `rx[19]`.
+pub fn decode_aula_frame(rx: [u8], len: i32, timestamp_s: i64) -> DeviceReading {
+    if len < 7 || rx.len() < 7 {
+        return DeviceReading { conn: .Unavailable, timestamp_s }
+    }
+    if rx[0] != 0x13 || rx[1] != 0x4A || rx[2] != 0x01 {
+        return DeviceReading { conn: .Unavailable, timestamp_s }
+    }
+
+    // Verify 8-bit additive checksum when full 20-byte packet includes one
+    if len >= 20 && rx.len() >= 20 && rx[19] != 0 {
+        let sum: u32 = 0
+        for i in 0..19u64 {
+            sum += rx[i].to_u32()
+        }
+        let expected = (sum & 0xFF).to_u8()
+        if expected != rx[19] {
+            return DeviceReading { conn: .Unavailable, timestamp_s }
+        }
+    }
+
+    let pct_raw = rx[5].to_i32()
+    if pct_raw < 0 || pct_raw > 100 {
+        return DeviceReading { conn: .Unavailable, timestamp_s }
+    }
+
+    let charging = (rx[6] & 0x10) != 0
+    let full = charging && pct_raw >= 100
+
+    DeviceReading {
+        conn: .Connected,
+        transport: .UsbHid,
+        percent: pct_raw,
+        charging,
+        full,
+        voltage_mv: 0,
+        timestamp_s,
+    }
+}
+
+/// Decodes a raw transport capture for any device, cleanly falling back to
+/// Windows-reported Bluetooth battery percentage if USB HID is absent/silent.
+pub fn decode_device_capture(
+    kind: DeviceKind,
+    rx: [u8],
+    raw_status: i32,
+    bt_percent: i32,
+    timestamp_s: i64,
+) -> DeviceReading {
+    if raw_status == -4 {
+        return DeviceReading { conn: .Disabled, timestamp_s }
+    }
+    if raw_status == -5 {
+        return DeviceReading { conn: .Pending, timestamp_s }
+    }
+
+    if raw_status > 0 {
+        let decoded = match kind {
+            .Headset => decode_hyperx_frame(rx, raw_status, timestamp_s)
+            .Mouse => decode_logitech_frame(rx, raw_status, timestamp_s)
+            .Keyboard => decode_aula_frame(rx, raw_status, timestamp_s)
+        }
+        if decoded.conn is .Connected {
+            return decoded
+        }
+    }
+
+    // Honest Bluetooth battery fallback (only when Windows actually reports 0..100)
+    if bt_percent >= 0 && bt_percent <= 100 {
+        return DeviceReading {
+            conn: .Connected,
+            transport: .Bluetooth,
+            percent: bt_percent,
+            charging: false,
+            full: bt_percent >= 100,
+            voltage_mv: 0,
+            timestamp_s,
+        }
+    }
+
+    if raw_status == -1 {
+        return DeviceReading { conn: .Disconnected, timestamp_s }
+    }
+    DeviceReading { conn: .Unavailable, timestamp_s }
+}
+
+/// Maps a connection state + charging flag to the compact C bridge tray state code.
+pub fn tray_state_code_for(reading: DeviceReading) -> i32 {
+    match reading.conn {
+        .Disabled => TRAY_STATE_DISABLED
+        .Disconnected => TRAY_STATE_DISCONNECTED
+        .Pending => TRAY_STATE_UNAVAILABLE
+        .Unavailable => TRAY_STATE_UNAVAILABLE
+        .Connected => if reading.charging { TRAY_STATE_CHARGING } else { TRAY_STATE_OK }
+    }
+}
+
+pub fn reading_status_text(reading: DeviceReading, threshold_pct: i32) -> str {
+    match reading.conn {
+        .Pending => "Checking..."
+        .Disabled => "Paused"
+        .Disconnected => "Disconnected"
+        .Unavailable => "Unavailable"
+        .Connected => {
+            if reading.full {
+                "Fully Charged"
+            } else if reading.charging {
+                "Charging"
+            } else if reading.percent < threshold_pct {
+                "Low Battery"
+            } else if reading.percent < 100 {
+                "Discharging"
+            } else {
+                "Full"
+            }
+        }
+    }
+}
+
+pub fn format_pct_text(reading: DeviceReading) -> str {
+    if reading.conn is .Connected && reading.percent >= 0 {
+        return "${reading.percent}%"
+    }
+    "--"
+}
+
+pub fn format_transport_text(t: TransportKind) -> str {
+    match t {
+        .UsbHid => "2.4 GHz USB HID"
+        .Bluetooth => "Bluetooth"
+        .Unknown => "No active link"
+    }
+}

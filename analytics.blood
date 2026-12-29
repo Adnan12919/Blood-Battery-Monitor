@@ -1,0 +1,260 @@
+namespace battery_monitor
+
+pub const MAX_HISTORY_PER_DEVICE: u64 = 2048
+
+/// Appends a real hardware reading only when it adds new information (value or
+/// charging state changed, or >= 60s elapsed since the last sample).
+pub fn record_history_sample(mut hist: Vec<HistoryPoint>, reading: DeviceReading, retention_s: i64) {
+    if !(reading.conn is .Connected) || reading.percent < 0 || reading.timestamp_s <= 0 {
+        return
+    }
+
+    let n = hist.len()
+    if n > 0 {
+        let last = hist[n - 1]
+        let dt = reading.timestamp_s - last.ts
+        if dt < 60 && last.pct == reading.percent && last.charging == reading.charging {
+            return
+        }
+    }
+
+    hist.push(HistoryPoint {
+        ts: reading.timestamp_s,
+        pct: reading.percent,
+        charging: reading.charging,
+    })
+
+    prune_history(mut hist, reading.timestamp_s, retention_s)
+}
+
+/// Drops samples older than `retention_s` and caps total count for bounded RAM.
+pub fn prune_history(mut hist: Vec<HistoryPoint>, now_s: i64, retention_s: i64) {
+    let cutoff = now_s - retention_s
+    let keep: Vec<HistoryPoint> = []
+    let n = hist.len()
+    let start_idx: u64 = 0
+
+    for i in 0..n {
+        if hist[i].ts >= cutoff {
+            start_idx = i
+            break
+        }
+        start_idx = n
+    }
+
+    let remaining = n - start_idx
+    if remaining > MAX_HISTORY_PER_DEVICE {
+        start_idx = n - MAX_HISTORY_PER_DEVICE
+    }
+
+    for i in start_idx..n {
+        keep.push(hist[i])
+    }
+    hist = move keep
+}
+
+/// Returns a slice-copy of samples within `[now_s - range_s, now_s]`.
+pub fn filter_history(hist: [HistoryPoint], now_s: i64, range_s: i64) -> Vec<HistoryPoint> {
+    let cutoff = now_s - range_s
+    let out: Vec<HistoryPoint> = []
+    for p in hist {
+        if p.ts >= cutoff && p.pct >= 0 && p.pct <= 100 {
+            out.push(p)
+        }
+    }
+    out
+}
+
+/// Computes battery analytics and estimated remaining time (discharge) or time
+/// to full (charging) using linear regression on the latest contiguous segment
+/// sharing the device's current charging state. Never invents rates when fewer
+/// than 2 distinct time points or insufficient delta exist.
+pub fn compute_analytics(
+    hist: [HistoryPoint],
+    current: DeviceReading,
+    now_s: i64,
+    range_s: i64,
+) -> DeviceAnalytics {
+    let pts = filter_history(hist, now_s, range_s)
+    let count = pts.len()
+    if count == 0 {
+        return DeviceAnalytics {}
+    }
+
+    let min_p = pts[0].pct
+    let max_p = pts[0].pct
+    let sum_p: i64 = 0
+    for p in pts {
+        if p.pct < min_p { min_p = p.pct }
+        if p.pct > max_p { max_p = p.pct }
+        sum_p += p.pct.to_i64()
+    }
+    let avg_p = (sum_p / count.to_i64()).to_i32()
+
+    let out = DeviceAnalytics {
+        sample_count: count,
+        min_pct: min_p,
+        max_pct: max_p,
+        avg_pct: avg_p,
+    }
+
+    if !(current.conn is .Connected) || current.percent < 0 || count < 2 {
+        return out
+    }
+
+    // Walk backward to gather the latest contiguous segment with matching charge state
+    let seg_start = count - 1
+    let cur_chg = current.charging
+    loop (i: u64 = count - 1) {
+        if pts[i].charging != cur_chg {
+            break
+        }
+        seg_start = i
+        if i == 0 {
+            break
+        }
+        continue(i - 1)
+    }
+
+    let seg_len = count - seg_start
+    if seg_len < 2 {
+        return out
+    }
+
+    let t0 = pts[seg_start].ts
+    let span_s = pts[count - 1].ts - t0
+    // Require at least 2 minutes of span before showing an estimated rate
+    if span_s < 120 {
+        return out
+    }
+
+    // Ordinary least squares slope in % per hour
+    let n_f = seg_len.to_f64()
+    let sx: f64 = 0.0
+    let sy: f64 = 0.0
+    let sxx: f64 = 0.0
+    let sxy: f64 = 0.0
+
+    for i in seg_start..count {
+        let x = (pts[i].ts - t0).to_f64() / 3600.0
+        let y = pts[i].pct.to_f64()
+        sx += x
+        sy += y
+        sxx += x * x
+        sxy += x * y
+    }
+
+    let denom = n_f * sxx - sx * sx
+    if denom <= 0.0000001 {
+        return out
+    }
+
+    let slope = (n_f * sxy - sx * sy) / denom
+    out.has_rate = true
+    out.rate_pct_per_hr = slope.to_f32()
+
+    if !cur_chg && slope < -0.05 {
+        let hrs = current.percent.to_f64() / (-slope)
+        let mins = (hrs * 60.0).to_i32()
+        if mins > 0 && mins <= 60 * 24 * 30 {
+            out.has_eta = true
+            out.eta_minutes = mins
+        }
+    } else if cur_chg && slope > 0.05 && current.percent < 100 {
+        let hrs = (100 - current.percent).to_f64() / slope
+        let mins = (hrs * 60.0).to_i32()
+        if mins > 0 && mins <= 60 * 48 {
+            out.has_eta = true
+            out.eta_minutes = mins
+        }
+    }
+
+    out
+}
+
+pub fn format_duration_minutes(mins: i32) -> str {
+    if mins <= 0 {
+        return "< 1m"
+    }
+    let days = mins / 1440
+    let rem_m = mins - days * 1440
+    let hrs = rem_m / 60
+    let m = rem_m - hrs * 60
+    if days > 0 {
+        return "${days}d ${hrs}h"
+    }
+    if hrs > 0 {
+        return "${hrs}h ${m}m"
+    }
+    "${m}m"
+}
+
+pub fn format_eta_text(a: DeviceAnalytics, reading: DeviceReading) -> str {
+    if !(reading.conn is .Connected) {
+        return "Unavailable"
+    }
+    if reading.full {
+        return "Fully charged"
+    }
+    if a.has_eta {
+        if reading.charging {
+            return "Est. ${format_duration_minutes(a.eta_minutes)} to full"
+        }
+        return "Est. ${format_duration_minutes(a.eta_minutes)} left"
+    }
+    if reading.charging {
+        return "Estimating charge time..."
+    }
+    "Gathering discharge data"
+}
+
+pub fn format_rate_text(a: DeviceAnalytics) -> str {
+    if !a.has_rate {
+        return "--"
+    }
+    let tenths = (a.rate_pct_per_hr * 10.0).to_i32()
+    let abs_t = if tenths < 0 { -tenths } else { tenths }
+    let whole = abs_t / 10
+    let frac = abs_t - whole * 10
+    let sign = if tenths > 0 { "+" } else if tenths < 0 { "-" } else { "" }
+    "${sign}${whole}.${frac}% / hr"
+}
+
+pub fn format_last_updated(reading: DeviceReading, now_s: i64) -> str {
+    if reading.timestamp_s <= 0 {
+        return "Never updated"
+    }
+    let diff = now_s - reading.timestamp_s
+    if diff < 5 {
+        return "Just now"
+    }
+    if diff < 60 {
+        return "${diff}s ago"
+    }
+    let mins = diff / 60
+    if mins < 60 {
+        return "${mins}m ago"
+    }
+    let hrs = mins / 60
+    if hrs < 24 {
+        return "${hrs}h ago"
+    }
+    "${hrs / 24}d ago"
+}
+
+/// Computes delta text across the selected window (e.g. "-12% over 6h", "+18%").
+pub fn format_delta_text(hist: [HistoryPoint], now_s: i64, range_s: i64) -> str {
+    let pts = filter_history(hist, now_s, range_s)
+    let n = pts.len()
+    if n < 2 {
+        return "Collecting..."
+    }
+    let delta = pts[n - 1].pct - pts[0].pct
+    if delta > 0 {
+        return "+${delta}%"
+    }
+    if delta < 0 {
+        return "${delta}%"
+    }
+    "0%"
+}

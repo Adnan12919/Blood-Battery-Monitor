@@ -1,0 +1,91 @@
+namespace battery_monitor
+
+/// Renders the compact Windows 11 / BatteryHub-inspired hover report overlay
+/// when hovering over any peripheral indicator on the taskbar strip.
+pub fn draw_hover_overlay(
+    mut v: ui.View<Msg>,
+    kind: DeviceKind,
+    dev: DeviceState,
+    prefs: DevicePrefs,
+    settings: PersistedSettings,
+    hist: [HistoryPoint],
+    now_s: i64,
+    pal: Palette,
+) {
+    let accent_rgb = resolve_accent_rgb(kind, dev.reading, prefs, settings, pal.is_dark)
+    let accent = color_from_rgb_u32(accent_rgb)
+    let fg_rgb = resolve_icon_fg_rgb(kind, dev.reading, prefs, settings, pal.is_dark)
+    let fg = color_from_rgb_u32(fg_rgb)
+    let style = tray_style_from_code(settings.tray_style_code)
+    let range_s = graph_range_seconds(.Hour6)
+    let analytics = compute_analytics(hist, dev.reading, now_s, range_s)
+    let delta_txt = format_delta_text(hist, now_s, range_s)
+
+    let rad = settings.corner_radius.to_f32()
+    let root_st = v.style(ui.Style {
+        bg: .Some(pal.surface),
+        border: .Some(pal.border),
+        border_w: 2.0,
+        radius: rad,
+        pad: ui.Insets.all(14.0),
+        shadow_blur: 0.0,
+        shadow_dy: 4.0,
+        shadow_alpha: if pal.is_dark { 0.88 } else { 0.92 },
+    })
+    let name_st = v.style(ui.Style {
+        color: .Some(pal.text_primary),
+        font: ui.Font { size_pt: 13.5 },
+    })
+    let pct_st = v.style(ui.Style {
+        color: .Some(accent),
+        font: ui.Font { size_pt: 22.0, tabular_digits: true },
+    })
+    let sub_st = v.style(ui.Style {
+        color: .Some(pal.text_secondary),
+        font: ui.Font { size_pt: 11.5 },
+    })
+    let muted_st = v.style(ui.Style {
+        color: .Some(pal.text_muted),
+        font: ui.Font { size_pt: 10.5, tabular_digits: true },
+    })
+
+    v.col("ov_root", ui.Box { gap: 8.0, w: .Fill, h: .Fill, style: root_st }) { mut v =>
+        // Header: detailed device icon + custom name + status + percentage
+        v.row("ov_hdr", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+            v.canvas_static("ov_ico", ui.Size { w: 46.0, h: 46.0 }) { mut ctx =>
+                paint_device_indicator(mut ctx, kind, dev.reading, style, accent, fg, pal.track)
+            }
+            v.col("ov_meta", ui.Box { gap: 2.0, w: .Fill }) { mut v =>
+                v.label_styled(display_short_name(kind, prefs), name_st)
+                v.text("ov_st", reading_status_text(dev.reading, prefs.threshold_pct), sub_st)
+            }
+            v.label_styled(format_pct_text(dev.reading), pct_st)
+        }
+
+        // Exact ring-matched battery level bar
+        v.canvas_static("ov_bar", ui.Size { w: 266.0, h: 6.0 }) { mut ctx =>
+            paint_level_bar(mut ctx, dev.reading, accent, pal.track)
+        }
+
+        if !prefs.battery_only {
+            // BatteryHub-style hover history report header (range + delta + min/max)
+            v.row("ov_ghdr", ui.Box { gap: 6.0, justify: .SpaceBetween, align: .Center }) { mut v =>
+                v.text("ov_grng", "Last 6h · ${delta_txt}", muted_st)
+                let mm = if analytics.min_pct >= 0 { "Lo ${analytics.min_pct}% · Hi ${analytics.max_pct}%" } else { "No samples" }
+                v.text("ov_gmm", mm, muted_st)
+            }
+            v.canvas_static("ov_chart", ui.Size { w: 266.0, h: 56.0 }) { mut ctx =>
+                paint_history_chart(mut ctx, hist, now_s, range_s, prefs.threshold_pct, accent, pal)
+            }
+        }
+
+        // Footer: ETA + last updated + connection link & voltage
+        v.row("ov_foot", ui.Box { gap: 8.0, justify: .SpaceBetween, align: .Center }) { mut v =>
+            let eta = if prefs.battery_only { "Battery only" } else { format_eta_text(analytics, dev.reading) }
+            v.text("ov_eta", eta, sub_st)
+            v.text("ov_upd", format_last_updated(dev.reading, now_s), muted_st)
+        }
+        let volt = if dev.reading.voltage_mv > 0 { " · ${dev.reading.voltage_mv} mV" } else { "" }
+        v.text("ov_link", "${format_transport_text(dev.reading.transport)}${volt}", muted_st)
+    }
+}

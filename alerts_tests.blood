@@ -1,0 +1,90 @@
+namespace battery_monitor
+
+test "per-device alert suppresses duplicates and re-arms on recovery" {
+    let dev = DeviceState { kind: .Mouse }
+    let prefs = DevicePrefs { enabled: true, notify_enabled: true, threshold_pct: 20 }
+    let dedup = AlertPolicy { tiers: false, prevent_duplicates: true }
+    let no_dedup = AlertPolicy { tiers: false, prevent_duplicates: false }
+
+    dev.reading = DeviceReading { conn: .Connected, percent: 25 }
+    assert evaluate_tiered_low(mut dev, prefs, dedup) is .None
+
+    dev.reading.percent = 19
+    assert evaluate_tiered_low(mut dev, prefs, dedup) is .Low
+    assert dev.notified_low
+    assert dev.alert_count == 1
+
+    // Duplicate suppression active while staying below 20%
+    dev.reading.percent = 15
+    assert evaluate_tiered_low(mut dev, prefs, dedup) is .None
+
+    // Disabling duplicate suppression allows alert again
+    assert evaluate_tiered_low(mut dev, prefs, no_dedup) is .Low
+    assert dev.alert_count == 2
+
+    // Recovering above threshold + hysteresis (31%) re-arms
+    dev.reading.percent = 31
+    assert evaluate_tiered_low(mut dev, prefs, dedup) is .None
+    assert !dev.notified_low
+
+    dev.reading.percent = 18
+    assert evaluate_tiered_low(mut dev, prefs, dedup) is .Low
+}
+
+test "charging, offline, and disabled states never emit alerts" {
+    let prefs = DevicePrefs { enabled: true, notify_enabled: true, threshold_pct: 20 }
+    let pol = AlertPolicy {}
+
+    let d1 = DeviceState { kind: .Headset, reading: DeviceReading { conn: .Connected, percent: 5, charging: true } }
+    assert evaluate_tiered_low(mut d1, prefs, pol) is .None
+
+    let d2 = DeviceState { kind: .Headset, reading: DeviceReading { conn: .Disconnected, percent: 5 } }
+    assert evaluate_tiered_low(mut d2, prefs, pol) is .None
+
+    let p_off = DevicePrefs { enabled: true, notify_enabled: false, threshold_pct: 20 }
+    let d3 = DeviceState { kind: .Headset, reading: DeviceReading { conn: .Connected, percent: 5 } }
+    assert evaluate_tiered_low(mut d3, p_off, pol) is .None
+}
+
+test "changing threshold from 10 to 20 evaluates immediately" {
+    let dev = DeviceState { kind: .Keyboard, reading: DeviceReading { conn: .Connected, percent: 15 } }
+    let p10 = DevicePrefs { threshold_pct: 10 }
+    let p20 = DevicePrefs { threshold_pct: 20 }
+    let pol = AlertPolicy { tiers: false, prevent_duplicates: true }
+    assert evaluate_tiered_low(mut dev, p10, pol) is .None
+    assert reevaluate_after_threshold_change(mut dev, p20)
+    assert dev.notified_low
+}
+
+test "tiered low alerts fire Low -> Critical 10% -> Emergency 5% once per discharge" {
+    let dev = DeviceState { kind: .Mouse }
+    let prefs = DevicePrefs { enabled: true, notify_enabled: true, threshold_pct: 20 }
+    let pol = AlertPolicy {}
+
+    dev.reading = DeviceReading { conn: .Connected, percent: 18 }
+    assert evaluate_tiered_low(mut dev, prefs, pol) is .Low
+    assert evaluate_tiered_low(mut dev, prefs, pol) is .None
+
+    dev.reading.percent = 10
+    assert evaluate_tiered_low(mut dev, prefs, pol) is .Critical
+    assert evaluate_tiered_low(mut dev, prefs, pol) is .None
+
+    dev.reading.percent = 5
+    assert evaluate_tiered_low(mut dev, prefs, pol) is .Emergency
+    assert evaluate_tiered_low(mut dev, prefs, pol) is .None
+
+    // Re-arms cleanly when charging
+    dev.reading.charging = true
+    assert evaluate_tiered_low(mut dev, prefs, pol) is .None
+    assert !dev.low_latch.emergency
+}
+
+test "fully charged and 80% charge-limit alerts fire only on transitions" {
+    let dev = DeviceState { kind: .Headset, prev_percent: 95, reading: DeviceReading { conn: .Connected, percent: 100, charging: true, full: true } }
+    assert evaluate_fully_charged(mut dev, true)
+    assert !evaluate_fully_charged(mut dev, true)
+
+    let d2 = DeviceState { kind: .Keyboard, prev_percent: 78, reading: DeviceReading { conn: .Connected, percent: 80, charging: true } }
+    assert evaluate_charge_limit(mut d2, 80)
+    assert !evaluate_charge_limit(mut d2, 80)
+}

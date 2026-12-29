@@ -1,0 +1,176 @@
+namespace battery_monitor
+
+pub const ALERT_HYSTERESIS: i32 = 10
+pub const CRITICAL_LEVEL: i32 = 10
+pub const EMERGENCY_LEVEL: i32 = 5
+
+pub fn clamp_threshold(pct: i32) -> i32 {
+    if pct < 5 {
+        return 5
+    }
+    if pct > 50 {
+        return 50
+    }
+    pct
+}
+
+/// Returns custom alias if configured, otherwise the hardware model name.
+pub fn display_name(kind: DeviceKind, prefs: DevicePrefs) -> str {
+    let trimmed = prefs.alias.trim()
+    if trimmed.len() > 0 {
+        return trimmed
+    }
+    device_name(kind)
+}
+
+pub fn display_short_name(kind: DeviceKind, prefs: DevicePrefs) -> str {
+    let trimmed = prefs.alias.trim()
+    if trimmed.len() > 0 {
+        return trimmed
+    }
+    device_short_name(kind)
+}
+
+/// Tiered low-battery policy matching BatteryHub's `src/alert_rules.h`:
+/// - `Low` at threshold
+/// - `Critical` at 10% (when threshold > 10%)
+/// - `Emergency` at 5%
+/// Each tier fires once per discharge and re-arms on charging or recovery
+/// above `threshold + 10%`.
+@derive(Copy, Eq)
+pub struct AlertPolicy {
+    pub tiers: bool = true
+    pub prevent_duplicates: bool = true
+}
+
+pub fn evaluate_tiered_low(
+    mut dev: DeviceState,
+    prefs: DevicePrefs,
+    policy: AlertPolicy,
+) -> LowAlertKind {
+    if !prefs.enabled || !prefs.notify_enabled {
+        return .None
+    }
+    if !(dev.reading.conn is .Connected) || dev.reading.percent < 0 || dev.reading.percent > 100 {
+        return .None
+    }
+
+    let thr = clamp_threshold(prefs.threshold_pct)
+    if dev.reading.charging || dev.reading.percent > thr + ALERT_HYSTERESIS {
+        dev.notified_low = false
+        dev.low_latch = LowLatch {}
+        return .None
+    }
+
+    let p = dev.reading.percent
+    if !policy.prevent_duplicates {
+        if p <= EMERGENCY_LEVEL && policy.tiers { dev.alert_count += 1; return .Emergency }
+        if p <= CRITICAL_LEVEL && policy.tiers && thr > CRITICAL_LEVEL { dev.alert_count += 1; return .Critical }
+        if p < thr { dev.notified_low = true; dev.alert_count += 1; return .Low }
+        return .None
+    }
+
+    if policy.tiers && p <= EMERGENCY_LEVEL && !dev.low_latch.emergency {
+        dev.low_latch.emergency = true
+        dev.low_latch.critical = true
+        dev.low_latch.low = true
+        dev.notified_low = true
+        dev.alert_count += 1
+        return .Emergency
+    }
+    if policy.tiers && thr > CRITICAL_LEVEL && p <= CRITICAL_LEVEL && !dev.low_latch.critical {
+        dev.low_latch.critical = true
+        dev.low_latch.low = true
+        dev.notified_low = true
+        dev.alert_count += 1
+        return .Critical
+    }
+    if p < thr && !dev.low_latch.low {
+        dev.low_latch.low = true
+        dev.notified_low = true
+        dev.alert_count += 1
+        return .Low
+    }
+
+    .None
+}
+
+/// Fully charged alert (matches BatteryHub `ShouldNotifyCharged`): fires once
+/// per charge only when seen transitioning to 100% while charging.
+pub fn evaluate_fully_charged(mut dev: DeviceState, enabled: bool) -> bool {
+    if !enabled || !(dev.reading.conn is .Connected) || dev.reading.percent < 0 {
+        return false
+    }
+    if !dev.reading.charging && !dev.reading.full {
+        dev.charged_latch = ChargedLatch {}
+        return false
+    }
+    let is_full = dev.reading.full || dev.reading.percent >= 100
+    if !is_full {
+        dev.charged_latch.observed_charging = dev.reading.charging
+        return false
+    }
+    let rose = dev.prev_percent >= 0 && dev.prev_percent < 100
+    let should_fire = !dev.charged_latch.warned && (dev.charged_latch.observed_charging || rose)
+    dev.charged_latch.warned = true
+    should_fire
+}
+
+/// Unplug-to-save-battery charge limit alert (80 / 85 / 90%): fires once when
+/// crossing `limit` while charging; re-arms when unplugged or 5% below limit.
+pub fn evaluate_charge_limit(mut dev: DeviceState, limit_pct: i32) -> bool {
+    if limit_pct <= 0 || !(dev.reading.conn is .Connected) || dev.reading.percent < 0 {
+        return false
+    }
+    if !dev.reading.charging || dev.reading.percent < limit_pct - 5 {
+        dev.limit_warned = false
+        return false
+    }
+    if !dev.limit_warned && dev.reading.percent >= limit_pct && dev.reading.percent < 100 {
+        if dev.prev_percent >= 0 && dev.prev_percent < limit_pct {
+            dev.limit_warned = true
+            return true
+        }
+    }
+    false
+}
+
+pub fn reevaluate_after_threshold_change(
+    mut dev: DeviceState,
+    prefs: DevicePrefs,
+) -> bool {
+    let thr = clamp_threshold(prefs.threshold_pct)
+    if prefs.enabled && prefs.notify_enabled && dev.reading.conn is .Connected && !dev.reading.charging {
+        if dev.reading.percent >= 0 && dev.reading.percent < thr {
+            if !dev.notified_low {
+                dev.notified_low = true
+                dev.low_latch.low = true
+                dev.alert_count += 1
+                return true
+            }
+            return false
+        }
+    }
+    dev.notified_low = false
+    dev.low_latch = LowLatch {}
+    false
+}
+
+pub fn format_alert_title(kind: DeviceKind, pct: i32) -> str {
+    "${device_short_name(kind)} — ${pct}% Battery"
+}
+
+pub fn format_tiered_title(kind: DeviceKind, pct: i32, tier: LowAlertKind, prefs: DevicePrefs) -> str {
+    let nm = display_short_name(kind, prefs)
+    match tier {
+        .Emergency => "Emergency: ${nm} — ${pct}%"
+        .Critical => "Critical: ${nm} — ${pct}%"
+        .Low => "${nm} — ${pct}% Battery"
+        .None => "${nm} — ${pct}%"
+    }
+}
+
+pub fn format_alert_body(kind: DeviceKind, reading: DeviceReading, threshold_pct: i32) -> str {
+    let st = reading_status_text(reading, threshold_pct)
+    "${device_name(kind)} is at ${reading.percent}% (${st}, alert threshold ${threshold_pct}%)."
+}

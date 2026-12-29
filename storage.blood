@@ -1,0 +1,148 @@
+namespace battery_monitor
+
+@derive(std.Json)
+pub struct PersistedHistory {
+    pub headset: Vec<HistoryPoint> = []
+    pub mouse: Vec<HistoryPoint> = []
+    pub keyboard: Vec<HistoryPoint> = []
+}
+
+pub fn app_data_dir() -> str needs { std.sys.Env } {
+    let local = std.sys.Env.var("LOCALAPPDATA")
+    if local is .Some(base) {
+        return "${base}\\BloodyBatteryMonitor"
+    }
+    "."
+}
+
+pub fn settings_path() -> str needs { std.sys.Env } {
+    "${app_data_dir()}\\settings.json"
+}
+
+pub fn history_path() -> str needs { std.sys.Env } {
+    "${app_data_dir()}\\history.json"
+}
+
+pub fn log_path() -> str needs { std.sys.Env } {
+    "${app_data_dir()}\\monitor.log"
+}
+
+fn ensure_data_dir() needs { std.sys.Env, std.sys.Fs } {
+    std.sys.Fs.make_dir_all(app_data_dir()) catch {
+        std.sys.IoError { .. } => return
+    }
+}
+
+pub fn encode_settings_json(s: PersistedSettings) -> str {
+    std.json.encode(s)
+}
+
+pub fn decode_settings_json(text: str) -> PersistedSettings {
+    std.json.decode<PersistedSettings>(text) catch {
+        std.json.Bad { .. } => PersistedSettings {}
+    }
+}
+
+pub fn load_settings() -> PersistedSettings needs { std.sys.Env, std.sys.Fs } {
+    let raw = std.sys.Fs.read_text(settings_path()) catch {
+        std.sys.IoError { .. } => return PersistedSettings {}
+        std.Malformed { .. } => return PersistedSettings {}
+    }
+    decode_settings_json(raw)
+}
+
+pub fn save_settings(s: PersistedSettings) needs { std.sys.Env, std.sys.Fs } {
+    ensure_data_dir()
+    std.sys.write_text(settings_path(), encode_settings_json(s)) catch {
+        std.sys.IoError { .. } => return
+    }
+}
+
+pub fn encode_history_json(h: PersistedHistory) -> str {
+    std.json.encode(h)
+}
+
+pub fn decode_history_json(text: str) -> PersistedHistory {
+    std.json.decode<PersistedHistory>(text) catch {
+        std.json.Bad { .. } => PersistedHistory {}
+    }
+}
+
+pub fn load_history() -> PersistedHistory needs { std.sys.Env, std.sys.Fs } {
+    let raw = std.sys.Fs.read_text(history_path()) catch {
+        std.sys.IoError { .. } => return PersistedHistory {}
+        std.Malformed { .. } => return PersistedHistory {}
+    }
+    decode_history_json(raw)
+}
+
+pub fn save_history(h: PersistedHistory) needs { std.sys.Env, std.sys.Fs } {
+    ensure_data_dir()
+    std.sys.write_text(history_path(), encode_history_json(h)) catch {
+        std.sys.IoError { .. } => return
+    }
+}
+
+/// Lightweight diagnostic append log (capped to keep disk usage tiny).
+pub fn append_log(ts_s: i64, level: str, msg: str) needs { std.sys.Env, std.sys.Fs } {
+    ensure_data_dir()
+    let path = log_path()
+    let has_file = std.sys.Fs.exists(path) ?? false
+    let existing = if has_file {
+        std.sys.Fs.read_text(path) catch {
+            std.sys.IoError { .. } => "[log reset: read error]\n"
+            std.Malformed { .. } => "[log reset: invalid UTF-8]\n"
+        }
+    } else {
+        ""
+    }
+    let next = if existing.len() > 65536 {
+        "[${ts_s}] ${level}: ${msg}\n"
+    } else {
+        "${existing}[${ts_s}] ${level}: ${msg}\n"
+    }
+    std.sys.write_text(path, next) catch {
+        std.sys.IoError { .. } => return
+    }
+}
+
+pub fn export_status_json(
+    headset: DeviceState,
+    mouse: DeviceState,
+    keyboard: DeviceState,
+    settings: PersistedSettings,
+    now_s: i64,
+) needs { std.sys.Env, std.sys.Fs } {
+    ensure_data_dir()
+    let path = "${app_data_dir()}\\status.json"
+    let h_name = display_name(.Headset, settings.headset)
+    let m_name = display_name(.Mouse, settings.mouse)
+    let k_name = display_name(.Keyboard, settings.keyboard)
+    let body = "{\"updated_unix\":${now_s},\"devices\":[{\"name\":\"${h_name}\",\"percent\":${headset.reading.percent},\"charging\":${headset.reading.charging},\"voltage_mv\":${headset.reading.voltage_mv}},{\"name\":\"${m_name}\",\"percent\":${mouse.reading.percent},\"charging\":${mouse.reading.charging}},{\"name\":\"${k_name}\",\"percent\":${keyboard.reading.percent},\"charging\":${keyboard.reading.charging}}]}\n"
+    std.sys.write_text(path, body) catch {
+        std.sys.IoError { .. } => return
+    }
+}
+
+pub fn read_recent_log_lines(max_lines: u64) -> str needs { std.sys.Env, std.sys.Fs } {
+    let path = log_path()
+    let has_file = std.sys.Fs.exists(path) ?? false
+    if !has_file {
+        return "No diagnostic events logged yet."
+    }
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return "Could not read monitor.log"
+        std.Malformed { .. } => return "monitor.log contained invalid UTF-8"
+    }
+    let lines = text.lines()
+    let n = lines.len()
+    if n == 0 {
+        return "No diagnostic events logged yet."
+    }
+    let start = if n > max_lines { n - max_lines } else { 0 }
+    let out: Vec<str> = []
+    for i in start..n {
+        out.push(lines[i].clone())
+    }
+    std.text.join(out, "\n")
+}

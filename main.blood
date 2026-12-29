@@ -1,0 +1,758 @@
+namespace battery_monitor
+
+fn build_tooltip(kind: DeviceKind, dev: DeviceState, prefs: DevicePrefs, now_s: i64) -> str {
+    let pct_t = format_pct_text(dev.reading)
+    let st = reading_status_text(dev.reading, prefs.threshold_pct)
+    let upd = format_last_updated(dev.reading, now_s)
+    if dev.reading.voltage_mv > 0 && dev.reading.conn is .Connected {
+        return "${device_name(kind)}: ${pct_t} (${st}, ${dev.reading.voltage_mv} mV) · ${upd}"
+    }
+    "${device_name(kind)}: ${pct_t} (${st}) · ${upd}"
+}
+
+fn push_tray_for(kind: DeviceKind, dev: DeviceState, prefs: DevicePrefs, settings: PersistedSettings, is_dark: bool, now_s: i64) needs { NativeBridge } {
+    let id = device_id(kind)
+    let is_active = !settings.hide_inactive || (dev.reading.conn is .Connected)
+    let vis = if prefs.tray_visible && is_active { 1 } else { 0 }
+    let style = settings.tray_style_code
+    let pct = if dev.reading.conn is .Connected { dev.reading.percent } else { -1 }
+    let chg = if dev.reading.charging { 1 } else { 0 }
+    let state_code = tray_state_code_for(dev.reading) | (if prefs.glow { 16 } else { 0 })
+    let accent_rgb = resolve_accent_rgb(kind, dev.reading, prefs, settings, is_dark)
+    let icon_rgb = resolve_icon_fg_rgb(kind, dev.reading, prefs, settings, is_dark)
+    let dark_i = if is_dark { 1 } else { 0 }
+    let tip = build_tooltip(kind, dev, prefs, now_s)
+    let tip_bytes = std.bytes.of_str(tip)
+    NativeBridge.tray_update(id, vis, style, pct, chg, state_code, accent_rgb, icon_rgb, dark_i, tip_bytes)
+}
+
+fn sync_all_trays(s: AppState) needs { NativeBridge } {
+    let pal = palette_for_settings(s.settings, s.win_is_light)
+    let flags: i32 =
+        (if s.settings.show_strip_backing { 1 } else { 0 }) |
+        (if s.settings.show_bar_under_pct { 2 } else { 0 }) |
+        (if s.settings.icon_glow_global { 4 } else { 0 }) |
+        (if s.settings.taskbar_locked { 8 } else { 0 })
+    NativeBridge.set_strip_appearance(
+        s.settings.taskbar_pos_code,
+        s.settings.taskbar_offset_px,
+        s.settings.taskbar_offset_y,
+        s.settings.taskbar_gap_px,
+        s.settings.taskbar_icon_size,
+        s.settings.icon_style_code,
+        s.settings.corner_radius,
+        flags,
+        pal.strip_bg_rgb,
+        pal.strip_hover_rgb,
+        pal.strip_border_rgb,
+        pal.strip_shadow_rgb,
+        pal.strip_text_rgb,
+        pal.strip_track_rgb,
+    )
+    push_tray_for(.Headset, s.headset, s.settings.headset, s.settings, pal.is_dark, s.now_s)
+    push_tray_for(.Mouse, s.mouse, s.settings.mouse, s.settings, pal.is_dark, s.now_s)
+    push_tray_for(.Keyboard, s.keyboard, s.settings.keyboard, s.settings, pal.is_dark, s.now_s)
+
+    // Sync floating click-through Game Overlay HUD
+    let p0 = if s.headset.reading.conn is .Connected { s.headset.reading.percent } else { -1 }
+    let p1 = if s.mouse.reading.conn is .Connected { s.mouse.reading.percent } else { -1 }
+    let p2 = if s.keyboard.reading.conn is .Connected { s.keyboard.reading.percent } else { -1 }
+    NativeBridge.update_game_overlay(
+        if s.settings.game_overlay_enabled { 1 } else { 0 },
+        s.settings.game_overlay_corner,
+        s.settings.game_overlay_opacity,
+        if s.settings.game_overlay_low_only { 1 } else { 0 },
+        p0, if s.headset.reading.charging { 1 } else { 0 }, resolve_accent_rgb(.Headset, s.headset.reading, s.settings.headset, s.settings, pal.is_dark),
+        p1, if s.mouse.reading.charging { 1 } else { 0 }, resolve_accent_rgb(.Mouse, s.mouse.reading, s.settings.mouse, s.settings, pal.is_dark),
+        p2, if s.keyboard.reading.charging { 1 } else { 0 }, resolve_accent_rgb(.Keyboard, s.keyboard.reading, s.settings.keyboard, s.settings, pal.is_dark),
+        pal.strip_bg_rgb,
+        pal.strip_border_rgb,
+        pal.strip_text_rgb,
+    )
+}
+
+fn sync_worker_config(settings: PersistedSettings) needs { NativeBridge } {
+    let eh = if settings.headset.enabled { 1 } else { 0 }
+    let em = if settings.mouse.enabled { 1 } else { 0 }
+    let ek = if settings.keyboard.enabled { 1 } else { 0 }
+    NativeBridge.worker_set_config(settings.poll_interval_ms, eh, em, ek)
+}
+
+fn read_err_string(dev_id: i32) -> str needs { NativeBridge } {
+    let buf: Vec<u8> = Vec.filled(96, 0u8)
+    let n = NativeBridge.get_last_error(dev_id, mut buf)
+    if n <= 0 {
+        return ""
+    }
+    let sl = buf[0..n.to_u64()]
+    std.text.from_utf8_slice(sl) catch {
+        std.Malformed { .. } => "Diagnostic message contained invalid UTF-8"
+    }
+}
+
+fn ingest_device(
+    mut dev: DeviceState,
+    mut hist: Vec<HistoryPoint>,
+    prefs: DevicePrefs,
+    settings: PersistedSettings,
+    now_s: i64,
+) -> str needs { NativeBridge, std.sys.Env, std.sys.Fs } {
+    let id = device_id(dev.kind)
+    let buf: Vec<u8> = Vec.filled(FRAME_LEN, 0u8)
+    let status = NativeBridge.get_raw_frame(id, mut buf)
+    let bt_pct = NativeBridge.get_raw_bt_percent(id)
+    let ts = NativeBridge.get_raw_timestamp(id)
+    let reading = decode_device_capture(dev.kind, buf, status, bt_pct, if ts > 0 { ts } else { now_s })
+
+    let prev_conn = dev.reading.conn
+    let prev_pct = dev.reading.percent
+    dev.prev_percent = prev_pct
+    dev.reading = reading
+
+    if reading.conn is .Connected && !prefs.battery_only {
+        let ret_s = retention_seconds(retention_from_days(settings.retention_days))
+        record_history_sample(mut hist, reading, ret_s)
+    }
+
+    if prev_conn != reading.conn || (reading.conn is .Connected && prev_pct != reading.percent) {
+        append_log(now_s, "INFO", "${display_short_name(dev.kind, prefs)}: ${format_pct_text(reading)} (${reading_status_text(reading, prefs.threshold_pct)})")
+    }
+
+    // BatteryHub tiered low-battery alert policy
+    let tier = evaluate_tiered_low(mut dev, prefs, AlertPolicy {
+        tiers: settings.tiered_alerts,
+        prevent_duplicates: settings.prevent_duplicate_alerts,
+    })
+    if !(tier is .None) {
+        let t = std.bytes.of_str(format_tiered_title(dev.kind, reading.percent, tier, prefs))
+        let b = std.bytes.of_str(format_alert_body(dev.kind, reading, prefs.threshold_pct))
+        NativeBridge.notify_low(id, t, b)
+        if settings.alert_sound { NativeBridge.play_alert_sound() }
+        append_log(now_s, "WARN", "Tiered alert sent for ${display_short_name(dev.kind, prefs)} (${reading.percent}%)")
+    }
+
+    // BatteryHub "Fully charged" alert (100% transition while charging)
+    if prefs.notify_enabled && evaluate_fully_charged(mut dev, settings.notify_fully_charged) {
+        let nm = display_short_name(dev.kind, prefs)
+        let t = std.bytes.of_str("${nm} — Fully Charged")
+        let b = std.bytes.of_str("${nm} reached 100%. You can unplug the charger.")
+        NativeBridge.notify_low(id, t, b)
+        append_log(now_s, "INFO", "Fully charged alert sent for ${nm}")
+    }
+
+    // BatteryHub "Unplug to save battery" charge-limit alert (80/85/90%)
+    if prefs.notify_enabled && evaluate_charge_limit(mut dev, settings.charge_limit_pct) {
+        let nm = display_short_name(dev.kind, prefs)
+        let t = std.bytes.of_str("${nm} reached ${reading.percent}%")
+        let b = std.bytes.of_str("Charge limit (${settings.charge_limit_pct}%) reached — unplug to preserve battery health.")
+        NativeBridge.notify_low(id, t, b)
+        append_log(now_s, "INFO", "Charge-limit alert sent for ${nm}")
+    }
+
+    read_err_string(id)
+}
+
+fn update_prefs(mut s: AppState, kind: DeviceKind, next: DevicePrefs) needs { NativeBridge, std.sys.Env, std.sys.Fs } {
+    match kind {
+        .Headset => {
+            s.settings.headset = next.clone()
+            if reevaluate_after_threshold_change(mut s.headset, next) {
+                let t = std.bytes.of_str(format_alert_title(kind, s.headset.reading.percent))
+                let b = std.bytes.of_str(format_alert_body(kind, s.headset.reading, next.threshold_pct))
+                NativeBridge.notify_low(0, t, b)
+            }
+        }
+        .Mouse => {
+            s.settings.mouse = next.clone()
+            if reevaluate_after_threshold_change(mut s.mouse, next) {
+                let t = std.bytes.of_str(format_alert_title(kind, s.mouse.reading.percent))
+                let b = std.bytes.of_str(format_alert_body(kind, s.mouse.reading, next.threshold_pct))
+                NativeBridge.notify_low(1, t, b)
+            }
+        }
+        .Keyboard => {
+            s.settings.keyboard = next.clone()
+            if reevaluate_after_threshold_change(mut s.keyboard, next) {
+                let t = std.bytes.of_str(format_alert_title(kind, s.keyboard.reading.percent))
+                let b = std.bytes.of_str(format_alert_body(kind, s.keyboard.reading, next.threshold_pct))
+                NativeBridge.notify_low(2, t, b)
+            }
+        }
+    }
+    save_settings(s.settings)
+    sync_worker_config(s.settings)
+    sync_all_trays(s)
+}
+
+fn configure_windows(s: AppState, mut sh: ui.app.Shell<WinId, Msg>) {
+    let mode = match s.settings.theme_code {
+        1 => ThemeMode.Dark
+        2 => ThemeMode.Light
+        _ => ThemeMode.System
+    }
+    let ui_theme = if resolve_is_dark(mode, s.win_is_light) { ui.tokens.Theme.Dark } else { ui.tokens.Theme.Light }
+
+    sh.window_with(.Main, "Bloody Battery Monitor", ui.app.WindowSpec {
+        kind: .Standard {
+            initial_size: ui.app.Size { w: 740.0, h: 632.0 },
+            min: .Some(ui.app.Size { w: 640.0, h: 540.0 }),
+            close: .Hide,
+            visible: s.main_visible,
+        },
+        theme: ui_theme,
+    })
+
+    sh.window_with(.Overlay, "Battery Overlay", ui.app.WindowSpec {
+        kind: .OverlayHud {
+            size: ui.app.Size { w: 294.0, h: 222.0 },
+            ignores_mouse: false,
+            level: .Status,
+            close: .Hide,
+            visible: false,
+        },
+        theme: ui_theme,
+    })
+
+    sh.on_close(.WindowClose)
+    sh.every("sync", std.time.millis(180), .SyncTick)
+}
+
+fn draw_window(id: WinId, s: AppState, mut v: ui.View<Msg>) {
+    let pal = palette_for_settings(s.settings, s.win_is_light)
+
+    match id {
+        .Main => draw_main_window(s, mut v)
+        .Overlay => {
+            let kind = match s.hover_dev {
+                1 => DeviceKind.Mouse
+                2 => DeviceKind.Keyboard
+                _ => DeviceKind.Headset
+            }
+            let dev = match kind {
+                .Headset => s.headset
+                .Mouse => s.mouse
+                .Keyboard => s.keyboard
+            }
+            let prefs = prefs_for(s.settings, kind)
+            let hist = match kind {
+                .Headset => s.history.headset
+                .Mouse => s.history.mouse
+                .Keyboard => s.history.keyboard
+            }
+            draw_hover_overlay(mut v, kind, dev, prefs, s.settings, hist, s.now_s, pal)
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        provide { ui.WindowHost, NativeBridge } {
+            let now0 = NativeBridge.get_unix_time()
+            let settings = load_settings()
+            // Reflect real Windows startup registry status on launch
+            settings.start_with_windows = NativeBridge.get_startup_enabled() != 0
+            let history = load_history()
+
+            let _ = NativeBridge.init()
+            NativeBridge.set_hotkeys_enabled(if settings.hotkeys_enabled { 1 } else { 0 })
+            let (o0, o1, o2) = tray_order_tuple(tray_order_from_code(settings.tray_order_code))
+            NativeBridge.tray_reorder(o0, o1, o2)
+            sync_worker_config(settings)
+            append_log(now0, "INFO", "Bloody Battery Monitor started")
+
+            let state = AppState {
+                headset: DeviceState { kind: .Headset },
+                mouse: DeviceState { kind: .Mouse },
+                keyboard: DeviceState { kind: .Keyboard },
+                history: move history,
+                settings: move settings,
+                win_is_light: NativeBridge.get_windows_light_theme() != 0,
+                now_s: now0,
+                mic_muted: NativeBridge.get_mic_muted(),
+                last_history_save_s: now0,
+            }
+            sync_all_trays(state)
+
+            let runner = ui.app.Runner.open<WinId, Msg>()
+            defer {
+                save_history(state.history)
+                save_settings(state.settings)
+                append_log(NativeBridge.get_unix_time(), "INFO", "Shutting down cleanly")
+                runner.close()
+                NativeBridge.shutdown()
+            }
+            runner.set_quit_policy(.Explicit)
+
+            loop {
+                if state.should_quit {
+                    runner.request_quit()
+                    break
+                }
+                if state.need_invalidate {
+                    state.need_invalidate = false
+                    if state.main_visible {
+                        runner.invalidate(.Main)
+                        if state.main_hwnd != 0 {
+                            NativeBridge.window_show(state.main_hwnd)
+                        }
+                    }
+                }
+
+                let mhw = runner.window_handle(.Main)
+                if mhw != 0 && mhw != state.main_hwnd {
+                    state.main_hwnd = mhw
+                    state.icon_initialized = false
+                    NativeBridge.set_main_hwnd(mhw)
+                    if state.main_visible {
+                        NativeBridge.window_show(mhw)
+                    }
+                }
+                if mhw != 0 && !state.icon_initialized {
+                    let mode = match state.settings.theme_code {
+                        1 => ThemeMode.Dark
+                        2 => ThemeMode.Light
+                        _ => ThemeMode.System
+                    }
+                    let dark_b = resolve_is_dark(mode, state.win_is_light)
+                    let acc = resolve_accent_rgb(.Headset, state.headset.reading, state.settings.headset, state.settings, dark_b)
+                    let fg = resolve_icon_fg_rgb(.Headset, state.headset.reading, state.settings.headset, state.settings, dark_b)
+                    NativeBridge.set_window_icon(mhw, state.settings.tray_style_code, -1, acc, fg, if dark_b { 1 } else { 0 })
+                    state.icon_initialized = true
+                }
+
+                let ohw = runner.window_handle(.Overlay)
+                if ohw != 0 && ohw != state.overlay_hwnd {
+                    state.overlay_hwnd = ohw
+                    NativeBridge.set_overlay_hwnd(ohw)
+                }
+
+                let alive = runner.next(
+                    mut state,
+                    configure_windows,
+                    draw_window,
+                    { mut s, move msg, mut _cmds =>
+                        match move msg {
+                            .SwitchTab(t) => s.tab = t
+                            .SwitchSettingsPage(pg) => {
+                                s.settings_page = pg
+                                if pg is .Help {
+                                    s.recent_log = read_recent_log_lines(18)
+                                } else if pg is .Sound {
+                                    s.mic_muted = NativeBridge.get_mic_muted()
+                                }
+                            }
+                            .SelectAnalyticsDevice(k) => s.analytics_dev = k
+                            .SetGraphRange(r) => {
+                                s.settings.graph_range_code = ui.Choice.index(r).to_i32()
+                                save_settings(s.settings)
+                            }
+                            .RefreshAll => NativeBridge.request_refresh(7)
+                            .RefreshDevice(k) => {
+                                let mask = 1 << device_id(k)
+                                NativeBridge.request_refresh(mask)
+                            }
+                            .HideToTray => {
+                                s.main_visible = false
+                                if s.main_hwnd != 0 {
+                                    NativeBridge.window_hide(s.main_hwnd)
+                                }
+                            }
+                            .WindowClose => {
+                                if s.settings.minimize_to_tray {
+                                    s.main_visible = false
+                                    if s.main_hwnd != 0 {
+                                        NativeBridge.window_hide(s.main_hwnd)
+                                    }
+                                } else {
+                                    s.should_quit = true
+                                }
+                            }
+                            .SetTrayStyle(st) => {
+                                s.settings.tray_style_code = tray_style_code(st)
+                                save_settings(s.settings)
+                                sync_all_trays(s)
+                            }
+                            .SetIconStyle(ist) => {
+                                s.settings.icon_style_code = icon_style_code(ist)
+                                save_settings(s.settings)
+                                sync_all_trays(s)
+                            }
+                            .SetIconColorMode(ic) => {
+                                s.settings.icon_color_mode_code = icon_color_mode_code(ic)
+                                save_settings(s.settings)
+                                sync_all_trays(s)
+                            }
+                            .SetCornerRadius(rad) => {
+                                let clamped = if rad < 0 { 0 } else if rad > 20 { 20 } else { rad }
+                                s.settings.corner_radius = clamped
+                                save_settings(s.settings)
+                                sync_all_trays(s)
+                            }
+                            .SetThemeMode(m) => {
+                                s.settings.theme_code = ui.Choice.index(m).to_i32()
+                                s.win_is_light = NativeBridge.get_windows_light_theme() != 0
+                                save_settings(s.settings)
+                                sync_all_trays(s)
+                            }
+                            .SetColorTheme(ct) => {
+                                s.settings.color_theme_code = color_theme_code(ct)
+                                save_settings(s.settings)
+                                sync_all_trays(s)
+                            }
+                            .SetThemeAccent(ac) => {
+                                s.settings.theme_accent_code = color_preset_code(ac)
+                                save_settings(s.settings)
+                                sync_all_trays(s)
+                            }
+                            .SetTaskbarPos(tp) => {
+                                s.settings.taskbar_pos_code = taskbar_pos_code(tp)
+                                save_settings(s.settings)
+                                sync_all_trays(s)
+                            }
+                            .SetTaskbarOffset(px) => {
+                                s.settings.taskbar_offset_px = px
+                                save_settings(s.settings)
+                                sync_all_trays(s)
+                            }
+                            .SetTaskbarOffsetY(py) => {
+                                let clamped = if py < -20 { -20 } else if py > 20 { 20 } else { py }
+                                s.settings.taskbar_offset_y = clamped
+                                save_settings(s.settings)
+                                sync_all_trays(s)
+                            }
+                            .SetTaskbarGap(gp) => {
+                                let clamped = if gp < 0 { 0 } else if gp > 24 { 24 } else { gp }
+                                s.settings.taskbar_gap_px = clamped
+                                save_settings(s.settings)
+                                sync_all_trays(s)
+                            }
+                            .SetTaskbarIconSize(sz) => {
+                                let clamped = if sz < 22 { 22 } else if sz > 60 { 60 } else { sz }
+                                s.settings.taskbar_icon_size = clamped
+                                save_settings(s.settings)
+                                sync_all_trays(s)
+                            }
+                            .ToggleMicMute => {
+                                s.mic_muted = NativeBridge.toggle_mic_mute()
+                                if s.settings.alert_sound { NativeBridge.play_alert_sound() }
+                            }
+                            .ToggleHideInactive => {
+                                s.settings.hide_inactive = !s.settings.hide_inactive
+                                save_settings(s.settings)
+                                sync_all_trays(s)
+                            }
+                            .ToggleTaskbarLocked => {
+                                s.settings.taskbar_locked = !s.settings.taskbar_locked
+                                save_settings(s.settings)
+                                sync_all_trays(s)
+                            }
+                            .ToggleStripBacking => {
+                                s.settings.show_strip_backing = !s.settings.show_strip_backing
+                                save_settings(s.settings)
+                                sync_all_trays(s)
+                            }
+                            .ToggleBarUnderPct => {
+                                s.settings.show_bar_under_pct = !s.settings.show_bar_under_pct
+                                save_settings(s.settings)
+                                sync_all_trays(s)
+                            }
+                            .ToggleIconGlow => {
+                                s.settings.icon_glow_global = !s.settings.icon_glow_global
+                                save_settings(s.settings)
+                                sync_all_trays(s)
+                            }
+                            .SetDefaultAlert(pct) => {
+                                let c = clamp_threshold(pct)
+                                s.settings.default_alert_pct = c
+                                s.settings.headset.threshold_pct = c
+                                s.settings.mouse.threshold_pct = c
+                                s.settings.keyboard.threshold_pct = c
+                                save_settings(s.settings)
+                                sync_all_trays(s)
+                            }
+                            .ToggleTieredAlerts => {
+                                s.settings.tiered_alerts = !s.settings.tiered_alerts
+                                save_settings(s.settings)
+                            }
+                            .ToggleNotifyCharged => {
+                                s.settings.notify_fully_charged = !s.settings.notify_fully_charged
+                                save_settings(s.settings)
+                            }
+                            .SetChargeLimit(lim) => {
+                                s.settings.charge_limit_pct = lim
+                                save_settings(s.settings)
+                            }
+                            .ToggleAlertSound => {
+                                s.settings.alert_sound = !s.settings.alert_sound
+                                save_settings(s.settings)
+                            }
+                            .ToggleGameOverlay => {
+                                s.settings.game_overlay_enabled = !s.settings.game_overlay_enabled
+                                save_settings(s.settings)
+                                sync_all_trays(s)
+                            }
+                            .SetGameOverlayCorner(c) => {
+                                s.settings.game_overlay_corner = overlay_corner_code(c)
+                                save_settings(s.settings)
+                                sync_all_trays(s)
+                            }
+                            .SetGameOverlayOpacity(op) => {
+                                s.settings.game_overlay_opacity = op
+                                save_settings(s.settings)
+                                sync_all_trays(s)
+                            }
+                            .ToggleGameOverlayLowOnly => {
+                                s.settings.game_overlay_low_only = !s.settings.game_overlay_low_only
+                                save_settings(s.settings)
+                                sync_all_trays(s)
+                            }
+                            .ToggleHotkeys => {
+                                s.settings.hotkeys_enabled = !s.settings.hotkeys_enabled
+                                NativeBridge.set_hotkeys_enabled(if s.settings.hotkeys_enabled { 1 } else { 0 })
+                                save_settings(s.settings)
+                            }
+                            .ToggleDeviceBatteryOnly(k) => {
+                                let p = prefs_for(s.settings, k)
+                                p.battery_only = !p.battery_only
+                                update_prefs(mut s, k, p)
+                            }
+                            .ToggleDeviceGlow(k) => {
+                                let p = prefs_for(s.settings, k)
+                                p.glow = !p.glow
+                                update_prefs(mut s, k, p)
+                            }
+                            .ResetDeviceAlias(k) => {
+                                let p = prefs_for(s.settings, k)
+                                p.alias = ""
+                                update_prefs(mut s, k, p)
+                            }
+                            .ExportStatus => {
+                                export_status_json(s.headset, s.mouse, s.keyboard, s.settings, s.now_s)
+                                s.status_notice = "Exported status.json to data folder."
+                            }
+                            .ClearHistory => {
+                                s.history = PersistedHistory {}
+                                save_history(s.history)
+                                s.status_notice = "Cleared battery history."
+                            }
+                            .OpenDataFolder => {
+                                let d = std.bytes.of_str(app_data_dir())
+                                NativeBridge.open_folder(d)
+                            }
+                            .RefreshLog => {
+                                s.recent_log = read_recent_log_lines(18)
+                            }
+                            .ResetSettings => {
+                                s.settings = PersistedSettings {}
+                                save_settings(s.settings)
+                                sync_worker_config(s.settings)
+                                sync_all_trays(s)
+                                s.status_notice = "Reset all settings to defaults."
+                            }
+                            .ToggleBrandColors => {
+                                s.settings.brand_colors = !s.settings.brand_colors
+                                save_settings(s.settings)
+                                sync_all_trays(s)
+                            }
+                            .ToggleAutoLowRed => {
+                                s.settings.auto_low_red = !s.settings.auto_low_red
+                                save_settings(s.settings)
+                                sync_all_trays(s)
+                            }
+                            .SetPollInterval(p) => {
+                                s.settings.poll_interval_ms = poll_interval_ms(p)
+                                save_settings(s.settings)
+                                sync_worker_config(s.settings)
+                            }
+                            .SetRetention(r) => {
+                                s.settings.retention_days = retention_days_val(r)
+                                let rs = retention_seconds(r)
+                                prune_history(mut s.history.headset, s.now_s, rs)
+                                prune_history(mut s.history.mouse, s.now_s, rs)
+                                prune_history(mut s.history.keyboard, s.now_s, rs)
+                                save_settings(s.settings)
+                                save_history(s.history)
+                            }
+                            .TogglePreventDuplicates => {
+                                s.settings.prevent_duplicate_alerts = !s.settings.prevent_duplicate_alerts
+                                save_settings(s.settings)
+                            }
+                            .ToggleMinimizeToTray => {
+                                s.settings.minimize_to_tray = !s.settings.minimize_to_tray
+                                save_settings(s.settings)
+                            }
+                            .ToggleStartup => {
+                                let target = !s.settings.start_with_windows
+                                if NativeBridge.set_startup_enabled(if target { 1 } else { 0 }) != 0 {
+                                    s.settings.start_with_windows = target
+                                    save_settings(s.settings)
+                                }
+                            }
+                            .SetTrayOrder(ord) => {
+                                s.settings.tray_order_code = tray_order_code(ord)
+                                let (a, b, c) = tray_order_tuple(ord)
+                                NativeBridge.tray_reorder(a, b, c)
+                                save_settings(s.settings)
+                            }
+                            .ToggleDeviceEnabled(k) => {
+                                let p = prefs_for(s.settings, k)
+                                p.enabled = !p.enabled
+                                update_prefs(mut s, k, p)
+                            }
+                            .ToggleDeviceVisible(k) => {
+                                let p = prefs_for(s.settings, k)
+                                p.tray_visible = !p.tray_visible
+                                update_prefs(mut s, k, p)
+                            }
+                            .ToggleDeviceNotify(k) => {
+                                let p = prefs_for(s.settings, k)
+                                p.notify_enabled = !p.notify_enabled
+                                update_prefs(mut s, k, p)
+                            }
+                            .SetDeviceThreshold(k, pct) => {
+                                let p = prefs_for(s.settings, k)
+                                p.threshold_pct = clamp_threshold(pct)
+                                update_prefs(mut s, k, p)
+                            }
+                            .SetDeviceIconColor(k, ic) => {
+                                let p = prefs_for(s.settings, k)
+                                p.icon_color_code = icon_color_mode_code(ic)
+                                update_prefs(mut s, k, p)
+                            }
+                            .SendTestAlert(k) => {
+                                let dev = match k {
+                                    .Headset => s.headset
+                                    .Mouse => s.mouse
+                                    .Keyboard => s.keyboard
+                                }
+                                let p = prefs_for(s.settings, k)
+                                let shown_pct = if dev.reading.conn is .Connected { dev.reading.percent } else { p.threshold_pct - 1 }
+                                let fake_r = DeviceReading {
+                                    conn: .Connected,
+                                    transport: dev.reading.transport,
+                                    percent: shown_pct,
+                                    charging: false,
+                                    timestamp_s: s.now_s,
+                                }
+                                let t = std.bytes.of_str("[Test] ${format_alert_title(k, shown_pct)}")
+                                let b = std.bytes.of_str(format_alert_body(k, fake_r, p.threshold_pct))
+                                NativeBridge.notify_low(device_id(k), t, b)
+                            }
+                            .SyncTick => {
+                                let now_s = NativeBridge.get_unix_time()
+                                s.now_s = now_s
+
+                                // 1. Pull async HID snapshots when generation advances
+                                let gen = NativeBridge.get_snapshot_gen()
+                                if gen != s.last_gen {
+                                    s.last_gen = gen
+                                    s.win_is_light = NativeBridge.get_windows_light_theme() != 0
+                                    s.err_headset = ingest_device(mut s.headset, mut s.history.headset, s.settings.headset, s.settings, now_s)
+                                    s.err_mouse = ingest_device(mut s.mouse, mut s.history.mouse, s.settings.mouse, s.settings, now_s)
+                                    s.err_keyboard = ingest_device(mut s.keyboard, mut s.history.keyboard, s.settings.keyboard, s.settings, now_s)
+                                    sync_all_trays(s)
+
+                                    if now_s - s.last_history_save_s >= 60 {
+                                        save_history(s.history)
+                                        s.last_history_save_s = now_s
+                                    }
+                                }
+
+                                // 2. Sync native hover overlay with system tray dwell tracker
+                                let hdev = NativeBridge.get_hover_device()
+                                if hdev != s.hover_dev {
+                                    s.hover_dev = hdev
+                                    if hdev >= 0 && s.overlay_hwnd != 0 {
+                                        let packed = NativeBridge.get_hover_anchor().to_u64()
+                                        let ax = (packed & 0xFFFFFFFF).to_i32()
+                                        let ay = ((packed >> 32) & 0xFFFFFFFF).to_i32()
+                                        s.hover_x = ax
+                                        s.hover_y = ay
+                                        NativeBridge.position_overlay(s.overlay_hwnd, ax, ay, 294, 222, 1)
+                                    } else if s.overlay_hwnd != 0 {
+                                        NativeBridge.position_overlay(s.overlay_hwnd, 0, 0, 294, 222, 0)
+                                    }
+                                }
+
+                                // 3. Drain tray context-menu actions
+                                let act = NativeBridge.poll_action()
+                                if act == ACTION_SHOW_DASH {
+                                    s.tab = .Dashboard
+                                    s.main_visible = true
+                                    s.need_invalidate = true
+                                    if s.main_hwnd != 0 { NativeBridge.window_show(s.main_hwnd) }
+                                } else if act == ACTION_SHOW_STAT {
+                                    s.tab = .Analytics
+                                    s.main_visible = true
+                                    s.need_invalidate = true
+                                    if s.main_hwnd != 0 { NativeBridge.window_show(s.main_hwnd) }
+                                } else if act == ACTION_SHOW_SET {
+                                    s.tab = .Settings
+                                    s.main_visible = true
+                                    s.need_invalidate = true
+                                    if s.main_hwnd != 0 { NativeBridge.window_show(s.main_hwnd) }
+                                } else if act >= ACTION_THEME_BASE && act < ACTION_THEME_BASE + 6 {
+                                    s.settings.color_theme_code = act - ACTION_THEME_BASE
+                                    save_settings(s.settings)
+                                    sync_all_trays(s)
+                                } else if act >= ACTION_ISTYLE_BASE && act < ACTION_ISTYLE_BASE + 3 {
+                                    s.settings.icon_style_code = act - ACTION_ISTYLE_BASE
+                                    save_settings(s.settings)
+                                    sync_all_trays(s)
+                                } else if act >= ACTION_H_COLOR_BASE && act < ACTION_H_COLOR_BASE + 8 {
+                                    let p = s.settings.headset.clone()
+                                    p.icon_color_code = act - ACTION_H_COLOR_BASE
+                                    update_prefs(mut s, .Headset, p)
+                                } else if act >= ACTION_M_COLOR_BASE && act < ACTION_M_COLOR_BASE + 8 {
+                                    let p = s.settings.mouse.clone()
+                                    p.icon_color_code = act - ACTION_M_COLOR_BASE
+                                    update_prefs(mut s, .Mouse, p)
+                                } else if act >= ACTION_K_COLOR_BASE && act < ACTION_K_COLOR_BASE + 8 {
+                                    let p = s.settings.keyboard.clone()
+                                    p.icon_color_code = act - ACTION_K_COLOR_BASE
+                                    update_prefs(mut s, .Keyboard, p)
+                                } else if act >= ACTION_POS_BASE && act < ACTION_POS_BASE + 3 {
+                                    s.settings.taskbar_pos_code = act - ACTION_POS_BASE
+                                    save_settings(s.settings)
+                                    sync_all_trays(s)
+                                } else if act >= ACTION_STYLE_BASE && act < ACTION_STYLE_BASE + 3 {
+                                    s.settings.tray_style_code = act - ACTION_STYLE_BASE
+                                    save_settings(s.settings)
+                                    sync_all_trays(s)
+                                } else if act == ACTION_HK_DASH {
+                                    if s.main_visible {
+                                        s.main_visible = false
+                                        if s.main_hwnd != 0 { NativeBridge.window_hide(s.main_hwnd) }
+                                    } else {
+                                        s.main_visible = true
+                                        s.need_invalidate = true
+                                        if s.main_hwnd != 0 { NativeBridge.window_show(s.main_hwnd) }
+                                    }
+                                } else if act == ACTION_HK_REFRESH {
+                                    NativeBridge.request_refresh(7)
+                                } else if act == ACTION_HK_OVERLAY {
+                                    s.settings.game_overlay_enabled = !s.settings.game_overlay_enabled
+                                    save_settings(s.settings)
+                                    sync_all_trays(s)
+                                } else if act == ACTION_HK_MIC {
+                                    s.mic_muted = NativeBridge.toggle_mic_mute()
+                                } else if act == ACTION_STRIP_DRAG {
+                                    s.settings.taskbar_offset_px = NativeBridge.get_strip_offset_px()
+                                    save_settings(s.settings)
+                                } else if act == ACTION_REFRESH {
+                                    NativeBridge.request_refresh(7)
+                                } else if act == ACTION_EXIT {
+                                    s.should_quit = true
+                                }
+                            }
+                        }
+                    },
+                )
+                if !alive {
+                    break
+                }
+            }
+            0
+        }
+    }
+}

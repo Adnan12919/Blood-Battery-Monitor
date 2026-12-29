@@ -1,0 +1,781 @@
+namespace battery_monitor
+
+@derive(Copy, Eq)
+pub enum WinId {
+    Main
+    Overlay
+}
+
+@derive(Copy, Eq)
+pub enum Msg {
+    SyncTick
+    SwitchTab(NavTab)
+    SwitchSettingsPage(SettingsPage)
+    SelectAnalyticsDevice(DeviceKind)
+    SetGraphRange(GraphRange)
+    RefreshAll
+    RefreshDevice(DeviceKind)
+    HideToTray
+    WindowClose
+    SetTrayStyle(TrayStyle)
+    SetIconStyle(IconStyle)
+    SetIconColorMode(IconColorMode)
+    SetCornerRadius(i32)
+    SetThemeMode(ThemeMode)
+    SetColorTheme(ColorTheme)
+    SetThemeAccent(ColorPreset)
+    SetTaskbarPos(TaskbarPos)
+    SetTaskbarOffset(i32)
+    SetTaskbarOffsetY(i32)
+    SetTaskbarGap(i32)
+    SetTaskbarIconSize(i32)
+    ToggleTaskbarLocked
+    ToggleStripBacking
+    ToggleBarUnderPct
+    ToggleIconGlow
+    ToggleMicMute
+    ToggleHideInactive
+    ToggleBrandColors
+    ToggleAutoLowRed
+    SetPollInterval(PollInterval)
+    SetRetention(RetentionDays)
+    SetDefaultAlert(i32)
+    ToggleTieredAlerts
+    ToggleNotifyCharged
+    SetChargeLimit(i32)
+    ToggleAlertSound
+    TogglePreventDuplicates
+    ToggleMinimizeToTray
+    ToggleStartup
+    SetTrayOrder(TrayOrderPreset)
+    ToggleGameOverlay
+    SetGameOverlayCorner(OverlayCorner)
+    SetGameOverlayOpacity(i32)
+    ToggleGameOverlayLowOnly
+    ToggleHotkeys
+    ToggleDeviceEnabled(DeviceKind)
+    ToggleDeviceVisible(DeviceKind)
+    ToggleDeviceNotify(DeviceKind)
+    ToggleDeviceBatteryOnly(DeviceKind)
+    ToggleDeviceGlow(DeviceKind)
+    SetDeviceThreshold(DeviceKind, i32)
+    SetDeviceIconColor(DeviceKind, IconColorMode)
+    ResetDeviceAlias(DeviceKind)
+    SendTestAlert(DeviceKind)
+    ExportStatus
+    ClearHistory
+    OpenDataFolder
+    RefreshLog
+    ResetSettings
+}
+
+pub struct AppState {
+    pub tab: NavTab = .Dashboard
+    pub settings_page: SettingsPage = .Devices
+    pub analytics_dev: DeviceKind = .Headset
+    pub hover_dev: i32 = -1
+    pub hover_x: i32 = 0
+    pub hover_y: i32 = 0
+    pub headset: DeviceState
+    pub mouse: DeviceState
+    pub keyboard: DeviceState
+    pub history: PersistedHistory = PersistedHistory {}
+    pub settings: PersistedSettings = PersistedSettings {}
+    pub last_gen: i32 = -1
+    pub last_history_save_s: i64 = 0
+    pub win_is_light: bool = false
+    pub main_hwnd: u64 = 0
+    pub overlay_hwnd: u64 = 0
+    pub main_visible: bool = true
+    pub need_invalidate: bool = false
+    pub icon_initialized: bool = false
+    pub should_quit: bool = false
+    pub now_s: i64 = 0
+    pub mic_muted: i32 = -1
+    pub err_headset: str = ""
+    pub err_mouse: str = ""
+    pub err_keyboard: str = ""
+    pub recent_log: str = ""
+    pub status_notice: str = ""
+}
+
+fn themed_toggle(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    checked: bool,
+    move msg: Msg,
+    pal: Palette,
+) {
+    let track_st = v.style(ui.Style {
+        bg: .Some(if checked { pal.accent_ui } else { pal.track }),
+        border: .Some(if checked { pal.accent_ui } else { pal.border }),
+        border_w: 1.5,
+        radius: 10.0,
+        pad: ui.Insets.all(2.0),
+    })
+    let thumb_col = if checked { ui.Color.srgb(255, 255, 255, 1.0) } else { pal.text_muted }
+    let thumb_st = v.style(ui.Style { bg: .Some(thumb_col), radius: 8.0 })
+    let lbl_st = v.style(ui.Style {
+        color: .Some(if checked { pal.text_primary } else { pal.text_secondary }),
+        font: ui.Font { size_pt: 12.0 },
+    })
+
+    v.row(key, ui.Box { gap: 8.0, w: .Hug, align: .Center }) { mut v =>
+        v.on_click(move msg)
+        v.row("${key}_trk", ui.Box { w: .Fixed(36.0), h: .Fixed(20.0), align: .Center, justify: if checked { .End } else { .Start }, style: track_st }) { mut v =>
+            v.rect("${key}_thb", ui.Box { w: .Fixed(14.0), h: .Fixed(14.0), style: thumb_st })
+        }
+        v.label_styled(label, lbl_st)
+    }
+}
+
+fn themed_chip(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    active: bool,
+    move msg: Msg,
+    corner_r: f32,
+    pal: Palette,
+) {
+    let r = if corner_r > 10.0 { 10.0 } else { corner_r }
+    let st = v.style(ui.Style {
+        bg: .Some(if active { pal.accent_ui } else { pal.surface_subtle }),
+        border: .Some(if active { pal.accent_ui } else { pal.border }),
+        border_w: 1.5,
+        radius: r,
+        pad: ui.Insets.xy(10.0, 5.0),
+    })
+    let txt_st = v.style(ui.Style {
+        color: .Some(if active { ui.Color.srgb(255, 255, 255, 1.0) } else { pal.text_secondary }),
+        font: ui.Font { size_pt: 11.5 },
+    })
+    v.row(key, ui.Box { w: .Hug, align: .Center, style: st }) { mut v =>
+        v.on_click(move msg)
+        v.label_styled(label, txt_st)
+    }
+}
+
+fn sidebar_item(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    active: bool,
+    move msg: Msg,
+    rad: f32,
+    pal: Palette,
+) {
+    let r = if rad > 8.0 { 8.0 } else { rad }
+    let st = v.style(ui.Style {
+        bg: .Some(if active { pal.accent_ui } else { ui.Color.clear() }),
+        radius: r,
+        pad: ui.Insets.xy(10.0, 7.0),
+    })
+    let txt_st = v.style(ui.Style {
+        color: .Some(if active { ui.Color.srgb(255, 255, 255, 1.0) } else { pal.text_secondary }),
+        font: ui.Font { size_pt: 12.0 },
+    })
+    v.row(key, ui.Box { w: .Fill, align: .Center, style: st }) { mut v =>
+        v.on_click(move msg)
+        v.label_styled(label, txt_st)
+    }
+}
+
+pub fn prefs_for(s: PersistedSettings, k: DeviceKind) -> DevicePrefs {
+    match k {
+        .Headset => s.headset.clone()
+        .Mouse => s.mouse.clone()
+        .Keyboard => s.keyboard.clone()
+    }
+}
+
+pub fn device_card(
+    mut v: ui.View<Msg>,
+    key: str,
+    dev: DeviceState,
+    prefs: DevicePrefs,
+    settings: PersistedSettings,
+    hist: [HistoryPoint],
+    err_text: str,
+    now_s: i64,
+    pal: Palette,
+) {
+    let accent_rgb = resolve_accent_rgb(dev.kind, dev.reading, prefs, settings, pal.is_dark)
+    let accent = color_from_rgb_u32(accent_rgb)
+    let fg_rgb = resolve_icon_fg_rgb(dev.kind, dev.reading, prefs, settings, pal.is_dark)
+    let fg = color_from_rgb_u32(fg_rgb)
+    let style = tray_style_from_code(settings.tray_style_code)
+    let range_s = graph_range_seconds(.Hour6)
+    let analytics = compute_analytics(hist, dev.reading, now_s, range_s)
+
+    let card_st = v.style(ui.Style {
+        bg: .Some(pal.surface),
+        border: .Some(pal.border),
+        border_w: 2.0,
+        radius: settings.corner_radius.to_f32(),
+        pad: ui.Insets.all(14.0),
+        shadow_blur: 0.0,
+        shadow_dy: 4.0,
+        shadow_alpha: if pal.is_dark { 0.85 } else { 0.90 },
+    })
+    let name_st = v.style(ui.Style { color: .Some(pal.text_primary), font: ui.Font { size_pt: 14.5 } })
+    let model_st = v.style(ui.Style { color: .Some(pal.text_muted), font: ui.Font { size_pt: 11.5 } })
+    let meta_st = v.style(ui.Style { color: .Some(pal.text_secondary), font: ui.Font { size_pt: 11.5, tabular_digits: true } })
+    let pct_st = v.style(ui.Style { color: .Some(accent), font: ui.Font { size_pt: 25.0, tabular_digits: true } })
+
+    v.col(key, ui.Box { gap: 10.0, w: .Fill, style: card_st }) { mut v =>
+        v.row("${key}_top", ui.Box { gap: 14.0, align: .Center }) { mut v =>
+            v.canvas_static("${key}_ico", ui.Size { w: 56.0, h: 56.0 }) { mut ctx =>
+                paint_device_indicator(mut ctx, dev.kind, dev.reading, style, accent, fg, pal.track)
+            }
+
+            v.col("${key}_id", ui.Box { gap: 2.0, w: .Fill }) { mut v =>
+                v.row("${key}_nm_row", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                    v.label_styled(display_name(dev.kind, prefs), name_st)
+                    ui.kit.badge(
+                        mut v,
+                        "${key}_badge",
+                        reading_status_text(dev.reading, prefs.threshold_pct),
+                        status_badge_tone(dev.reading, prefs.threshold_pct),
+                        pal.ui_theme,
+                    )
+                }
+                v.text("${key}_mod", device_model_line(dev.kind), model_st)
+                if dev.reading.conn is .Connected {
+                    let volt = if dev.reading.voltage_mv > 0 { " · ${dev.reading.voltage_mv} mV" } else { "" }
+                    let tail = if prefs.battery_only { "Battery-only mode" } else { format_eta_text(analytics, dev.reading) }
+                    v.text("${key}_eta", "${format_transport_text(dev.reading.transport)}${volt} · ${tail}", meta_st)
+                } else if err_text.len() > 0 {
+                    v.text("${key}_err", err_text, model_st)
+                } else {
+                    v.text("${key}_off", "No hardware battery reading available", model_st)
+                }
+            }
+
+            v.col("${key}_rhs", ui.Box { gap: 6.0, w: .Hug, align: .End }) { mut v =>
+                v.label_styled(format_pct_text(dev.reading), pct_st)
+                themed_chip(mut v, "${key}_ref", "Refresh", false, .RefreshDevice(dev.kind), settings.corner_radius.to_f32(), pal)
+            }
+        }
+
+        v.row("${key}_vis", ui.Box { gap: 14.0, align: .Center }) { mut v =>
+            v.col("${key}_bar_col", ui.Box { gap: 4.0, w: .Fill }) { mut v =>
+                v.canvas_static("${key}_bar", ui.Size { w: 310.0, h: 7.0 }) { mut ctx =>
+                    paint_level_bar(mut ctx, dev.reading, accent, pal.track)
+                }
+                v.text("${key}_upd", "Updated ${format_last_updated(dev.reading, now_s)} · Alert below ${prefs.threshold_pct}%", model_st)
+            }
+            if !prefs.battery_only {
+                v.canvas_static("${key}_spark", ui.Size { w: 176.0, h: 38.0 }) { mut ctx =>
+                    paint_history_chart(mut ctx, hist, now_s, range_s, prefs.threshold_pct, accent, pal)
+                }
+            }
+        }
+    }
+}
+
+fn draw_dashboard_tab(mut v: ui.View<Msg>, s: AppState, pal: Palette) {
+    v.col("dash_col", ui.Box { gap: 12.0, w: .Fill }) { mut v =>
+        device_card(mut v, "c_headset", s.headset, s.settings.headset, s.settings, s.history.headset, s.err_headset, s.now_s, pal)
+        device_card(mut v, "c_mouse", s.mouse, s.settings.mouse, s.settings, s.history.mouse, s.err_mouse, s.now_s, pal)
+        device_card(mut v, "c_keyboard", s.keyboard, s.settings.keyboard, s.settings, s.history.keyboard, s.err_keyboard, s.now_s, pal)
+    }
+}
+
+fn draw_analytics_tab(mut v: ui.View<Msg>, s: AppState, pal: Palette) {
+    let dev = match s.analytics_dev {
+        .Headset => s.headset
+        .Mouse => s.mouse
+        .Keyboard => s.keyboard
+    }
+    let prefs = prefs_for(s.settings, s.analytics_dev)
+    let hist = match s.analytics_dev {
+        .Headset => s.history.headset
+        .Mouse => s.history.mouse
+        .Keyboard => s.history.keyboard
+    }
+    let range = match s.settings.graph_range_code {
+        0 => GraphRange.Hour1
+        2 => GraphRange.Hour24
+        3 => GraphRange.Day7
+        _ => GraphRange.Hour6
+    }
+    let range_s = graph_range_seconds(range)
+    let a = compute_analytics(hist, dev.reading, s.now_s, range_s)
+    let delta_txt = format_delta_text(hist, s.now_s, range_s)
+    let accent = color_from_rgb_u32(resolve_accent_rgb(s.analytics_dev, dev.reading, prefs, s.settings, pal.is_dark))
+    let rad = s.settings.corner_radius.to_f32()
+
+    let panel_st = v.style(ui.Style {
+        bg: .Some(pal.surface),
+        border: .Some(pal.border),
+        border_w: 2.0,
+        radius: rad,
+        pad: ui.Insets.all(16.0),
+        shadow_blur: 0.0,
+        shadow_dy: 4.0,
+        shadow_alpha: if pal.is_dark { 0.85 } else { 0.90 },
+    })
+    let title_st = v.style(ui.Style { color: .Some(pal.text_primary), font: ui.Font { size_pt: 15.0 } })
+    let label_st = v.style(ui.Style { color: .Some(pal.text_muted), font: ui.Font { size_pt: 11.0 } })
+    let val_st = v.style(ui.Style { color: .Some(pal.text_primary), font: ui.Font { size_pt: 15.5, tabular_digits: true } })
+
+    v.col("ana_col", ui.Box { gap: 12.0, w: .Fill }) { mut v =>
+        v.row("ana_ctrl", ui.Box { gap: 10.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+            v.row("ana_devs", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                themed_chip(mut v, "ad_h", "Headset", s.analytics_dev is .Headset, .SelectAnalyticsDevice(.Headset), rad, pal)
+                themed_chip(mut v, "ad_m", "Mouse", s.analytics_dev is .Mouse, .SelectAnalyticsDevice(.Mouse), rad, pal)
+                themed_chip(mut v, "ad_k", "Keyboard", s.analytics_dev is .Keyboard, .SelectAnalyticsDevice(.Keyboard), rad, pal)
+            }
+            v.row("ana_rng", ui.Box { gap: 4.0, w: .Hug, align: .Center }) { mut v =>
+                themed_chip(mut v, "rg_1h", "1h", range is .Hour1, .SetGraphRange(.Hour1), rad, pal)
+                themed_chip(mut v, "rg_6h", "6h", range is .Hour6, .SetGraphRange(.Hour6), rad, pal)
+                themed_chip(mut v, "rg_24h", "24h", range is .Hour24, .SetGraphRange(.Hour24), rad, pal)
+                themed_chip(mut v, "rg_7d", "7d", range is .Day7, .SetGraphRange(.Day7), rad, pal)
+            }
+        }
+
+        v.col("ana_chart_panel", ui.Box { gap: 10.0, w: .Fill, style: panel_st }) { mut v =>
+            v.row("ana_hdr", ui.Box { gap: 10.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+                v.label_styled("${display_name(s.analytics_dev, prefs)} · ${format_pct_text(dev.reading)}", title_st)
+                v.text("ana_eta", "${delta_txt} · ${format_eta_text(a, dev.reading)}", label_st)
+            }
+            v.canvas_static("ana_chart", ui.Size { w: 660.0, h: 192.0 }) { mut ctx =>
+                paint_history_chart(mut ctx, hist, s.now_s, range_s, prefs.threshold_pct, accent, pal)
+            }
+            if a.sample_count < 2 {
+                v.text("ana_note", "Collecting real hardware samples — discharge rate and ETA appear after at least 2 minutes of readings.", label_st)
+            } else {
+                v.text("ana_note", "Solid line = hardware readings. Dashed red line = ${prefs.threshold_pct}% threshold. Rate & ETA are estimates.", label_st)
+            }
+        }
+
+        v.col("ana_metrics", ui.Box { gap: 10.0, w: .Fill, style: panel_st }) { mut v =>
+            v.row("am_row", ui.Box { gap: 16.0, justify: .SpaceBetween }) { mut v =>
+                v.col("am_s", ui.Box { gap: 2.0, w: .Fill }) { mut v =>
+                    v.label_styled("Samples", label_st)
+                    v.text("am_sv", "${a.sample_count}", val_st)
+                }
+                v.col("am_r", ui.Box { gap: 2.0, w: .Fill }) { mut v =>
+                    v.label_styled("Est. Rate", label_st)
+                    v.text("am_rv", format_rate_text(a), val_st)
+                }
+                v.col("am_mm", ui.Box { gap: 2.0, w: .Fill }) { mut v =>
+                    v.label_styled("Min / Max", label_st)
+                    let mm = if a.min_pct >= 0 { "${a.min_pct}% / ${a.max_pct}%" } else { "--" }
+                    v.text("am_mmv", mm, val_st)
+                }
+                v.col("am_a", ui.Box { gap: 2.0, w: .Fill }) { mut v =>
+                    v.label_styled("Average", label_st)
+                    let av = if a.avg_pct >= 0 { "${a.avg_pct}%" } else { "--" }
+                    v.text("am_av", av, val_st)
+                }
+            }
+        }
+    }
+}
+
+fn draw_device_panel(mut v: ui.View<Msg>, key: str, kind: DeviceKind, prefs: DevicePrefs, rad: f32, pal: Palette) {
+    let lbl_st = v.style(ui.Style { color: .Some(pal.text_primary), font: ui.Font { size_pt: 13.0 } })
+    let sub_st = v.style(ui.Style { color: .Some(pal.text_muted), font: ui.Font { size_pt: 11.0 } })
+    let cur_ic = icon_color_mode_from_code(prefs.icon_color_code)
+
+    v.col(key, ui.Box { gap: 8.0, w: .Fill }) { mut v =>
+        v.row("${key}_h", ui.Box { gap: 8.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+            v.label_styled("${display_name(kind, prefs)} (${device_category(kind)})", lbl_st)
+            themed_chip(mut v, "${key}_rst", "Reset Name", false, .ResetDeviceAlias(kind), rad, pal)
+        }
+        v.row("${key}_togs", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+            themed_toggle(mut v, "${key}_en", "Monitor", prefs.enabled, .ToggleDeviceEnabled(kind), pal)
+            themed_toggle(mut v, "${key}_vis", "Taskbar", prefs.tray_visible, .ToggleDeviceVisible(kind), pal)
+            themed_toggle(mut v, "${key}_ntf", "Alert", prefs.notify_enabled, .ToggleDeviceNotify(kind), pal)
+            themed_toggle(mut v, "${key}_bo", "Battery only", prefs.battery_only, .ToggleDeviceBatteryOnly(kind), pal)
+            themed_toggle(mut v, "${key}_gl", "Glow", prefs.glow, .ToggleDeviceGlow(kind), pal)
+        }
+        v.row("${key}_r2", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+            v.text("${key}_tl", "Alert ${prefs.threshold_pct}%", sub_st)
+            themed_chip(mut v, "${key}_t10", "10%", prefs.threshold_pct == 10, .SetDeviceThreshold(kind, 10), rad, pal)
+            themed_chip(mut v, "${key}_t15", "15%", prefs.threshold_pct == 15, .SetDeviceThreshold(kind, 15), rad, pal)
+            themed_chip(mut v, "${key}_t20", "20%", prefs.threshold_pct == 20, .SetDeviceThreshold(kind, 20), rad, pal)
+            ui.kit.slider(mut v, "${key}_sl", "Threshold", prefs.threshold_pct.to_f32(), ui.kit.SliderSpec { min: 5.0, max: 45.0, step: 5.0, width: 100.0 }, pal.ui_theme, { val => .SetDeviceThreshold(kind, val.to_i32()) })
+            themed_chip(mut v, "${key}_tst", "Test Alert", false, .SendTestAlert(kind), rad, pal)
+        }
+        v.row("${key}_r3", ui.Box { gap: 4.0, align: .Center }) { mut v =>
+            v.text("${key}_icl", "Icon color", sub_st)
+            themed_chip(mut v, "${key}_ic_m", "Match", cur_ic is .MatchRing, .SetDeviceIconColor(kind, .MatchRing), rad, pal)
+            themed_chip(mut v, "${key}_ic_w", "White", cur_ic is .White, .SetDeviceIconColor(kind, .White), rad, pal)
+            themed_chip(mut v, "${key}_ic_r", "Red", cur_ic is .Red, .SetDeviceIconColor(kind, .Red), rad, pal)
+            themed_chip(mut v, "${key}_ic_c", "Cyan", cur_ic is .Cyan, .SetDeviceIconColor(kind, .Cyan), rad, pal)
+            themed_chip(mut v, "${key}_ic_g", "Green", cur_ic is .Green, .SetDeviceIconColor(kind, .Green), rad, pal)
+            themed_chip(mut v, "${key}_ic_a", "Amber", cur_ic is .Amber, .SetDeviceIconColor(kind, .Amber), rad, pal)
+            themed_chip(mut v, "${key}_ic_v", "Violet", cur_ic is .Violet, .SetDeviceIconColor(kind, .Violet), rad, pal)
+            themed_chip(mut v, "${key}_ic_gd", "Gold", cur_ic is .Gold, .SetDeviceIconColor(kind, .Gold), rad, pal)
+        }
+    }
+}
+
+fn draw_settings_tab(mut v: ui.View<Msg>, s: AppState, pal: Palette) {
+    let rad = s.settings.corner_radius.to_f32()
+    let side_st = v.style(ui.Style {
+        bg: .Some(pal.toolbar),
+        border: .Some(pal.border),
+        border_w: 2.0,
+        radius: rad,
+        pad: ui.Insets.all(8.0),
+    })
+    let sec_st = v.style(ui.Style {
+        bg: .Some(pal.surface),
+        border: .Some(pal.border),
+        border_w: 2.0,
+        radius: rad,
+        pad: ui.Insets.all(14.0),
+        shadow_blur: 0.0,
+        shadow_dy: 3.0,
+        shadow_alpha: if pal.is_dark { 0.80 } else { 0.88 },
+    })
+    let h_st = v.style(ui.Style { color: .Some(pal.text_primary), font: ui.Font { size_pt: 14.0 } })
+    let lbl_st = v.style(ui.Style { color: .Some(pal.text_secondary), font: ui.Font { size_pt: 12.0 } })
+    let note_st = v.style(ui.Style { color: .Some(pal.text_muted), font: ui.Font { size_pt: 11.0 } })
+
+    v.row("set_layout", ui.Box { gap: 12.0, w: .Fill, h: .Fill }) { mut v =>
+        // BatteryHub 8-page settings sidebar!
+        v.col("set_nav", ui.Box { gap: 4.0, w: .Fixed(132.0), h: .Hug, style: side_st }) { mut v =>
+            sidebar_item(mut v, "sp_dev", "Devices", s.settings_page is .Devices, .SwitchSettingsPage(.Devices), rad, pal)
+            sidebar_item(mut v, "sp_look", "Look", s.settings_page is .Look, .SwitchSettingsPage(.Look), rad, pal)
+            sidebar_item(mut v, "sp_pos", "Position", s.settings_page is .Position, .SwitchSettingsPage(.Position), rad, pal)
+            sidebar_item(mut v, "sp_alrt", "Alerts", s.settings_page is .Alerts, .SwitchSettingsPage(.Alerts), rad, pal)
+            sidebar_item(mut v, "sp_ov", "Game Overlay", s.settings_page is .Overlay, .SwitchSettingsPage(.Overlay), rad, pal)
+            sidebar_item(mut v, "sp_snd", "Sound & Keys", s.settings_page is .Sound, .SwitchSettingsPage(.Sound), rad, pal)
+            sidebar_item(mut v, "sp_gen", "General", s.settings_page is .General, .SwitchSettingsPage(.General), rad, pal)
+            sidebar_item(mut v, "sp_hlp", "Help & Logs", s.settings_page is .Help, .SwitchSettingsPage(.Help), rad, pal)
+        }
+
+        // Page content
+        v.scroll("set_body", ui.Box { gap: 10.0, w: .Fill, h: .Fill }) { mut v =>
+            match s.settings_page {
+                .Devices => {
+                    v.col("pg_dev", ui.Box { gap: 12.0, w: .Fill, style: sec_st }) { mut v =>
+                        v.label_styled("Connected Peripherals", h_st)
+                        draw_device_panel(mut v, "dp_h", .Headset, s.settings.headset, rad, pal)
+                        ui.kit.divider_h(mut v, "dd1", pal.ui_theme)
+                        draw_device_panel(mut v, "dp_m", .Mouse, s.settings.mouse, rad, pal)
+                        ui.kit.divider_h(mut v, "dd2", pal.ui_theme)
+                        draw_device_panel(mut v, "dp_k", .Keyboard, s.settings.keyboard, rad, pal)
+                    }
+                }
+                .Look => {
+                    let style = tray_style_from_code(s.settings.tray_style_code)
+                    let istyle = icon_style_from_code(s.settings.icon_style_code)
+                    let ctheme = color_theme_from_code(s.settings.color_theme_code)
+                    let acc = color_preset_from_code(s.settings.theme_accent_code)
+                    let bmode = match s.settings.theme_code {
+                        1 => ThemeMode.Dark
+                        2 => ThemeMode.Light
+                        _ => ThemeMode.System
+                    }
+                    v.col("pg_look", ui.Box { gap: 11.0, w: .Fill, style: sec_st }) { mut v =>
+                        v.label_styled("Look & Theme", h_st)
+                        v.row("lk_t", ui.Box { gap: 6.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+                            v.text("lk_tl", "Theme", lbl_st)
+                            v.row("lk_tc", ui.Box { gap: 4.0, w: .Hug }) { mut v =>
+                                themed_chip(mut v, "t_bl", "Blood", ctheme is .Blood, .SetColorTheme(.Blood), rad, pal)
+                                themed_chip(mut v, "t_gr", "Gruvbox", ctheme is .Gruvbox, .SetColorTheme(.Gruvbox), rad, pal)
+                                themed_chip(mut v, "t_no", "Nord", ctheme is .Nord, .SetColorTheme(.Nord), rad, pal)
+                                themed_chip(mut v, "t_ca", "Catppuccin", ctheme is .Catppuccin, .SetColorTheme(.Catppuccin), rad, pal)
+                                themed_chip(mut v, "t_tk", "Tokyo", ctheme is .TokyoNight, .SetColorTheme(.TokyoNight), rad, pal)
+                                themed_chip(mut v, "t_rs", "Rose", ctheme is .RosePine, .SetColorTheme(.RosePine), rad, pal)
+                            }
+                        }
+                        v.row("lk_a", ui.Box { gap: 6.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+                            v.text("lk_al", "UI accent", lbl_st)
+                            v.row("lk_ac", ui.Box { gap: 4.0, w: .Hug }) { mut v =>
+                                themed_chip(mut v, "a_s", "Slate", acc is .Slate, .SetThemeAccent(.Slate), rad, pal)
+                                themed_chip(mut v, "a_g", "Green", acc is .Emerald, .SetThemeAccent(.Emerald), rad, pal)
+                                themed_chip(mut v, "a_b", "Blue", acc is .Ocean, .SetThemeAccent(.Ocean), rad, pal)
+                                themed_chip(mut v, "a_r", "Red", acc is .Crimson, .SetThemeAccent(.Crimson), rad, pal)
+                                themed_chip(mut v, "a_v", "Violet", acc is .Violet, .SetThemeAccent(.Violet), rad, pal)
+                                themed_chip(mut v, "a_a", "Amber", acc is .Amber, .SetThemeAccent(.Amber), rad, pal)
+                            }
+                        }
+                        v.row("lk_is", ui.Box { gap: 6.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+                            v.text("lk_isl", "Icon style", lbl_st)
+                            v.row("lk_isc", ui.Box { gap: 5.0, w: .Hug }) { mut v =>
+                                themed_chip(mut v, "is_m", "Modern", istyle is .Modern, .SetIconStyle(.Modern), rad, pal)
+                                themed_chip(mut v, "is_n", "New", istyle is .New, .SetIconStyle(.New), rad, pal)
+                                themed_chip(mut v, "is_o", "Old", istyle is .Old, .SetIconStyle(.Old), rad, pal)
+                            }
+                        }
+                        v.row("lk_ly", ui.Box { gap: 6.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+                            v.text("lk_lyl", "Taskbar layout", lbl_st)
+                            v.row("lk_lyc", ui.Box { gap: 5.0, w: .Hug }) { mut v =>
+                                themed_chip(mut v, "ly_r", "Ring", style is .Ring, .SetTrayStyle(.Ring), rad, pal)
+                                themed_chip(mut v, "ly_b", "Bar", style is .Bar, .SetTrayStyle(.Bar), rad, pal)
+                                themed_chip(mut v, "ly_p", "Percent", style is .Percent, .SetTrayStyle(.Percent), rad, pal)
+                            }
+                        }
+                        v.row("lk_br", ui.Box { gap: 6.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+                            v.text("lk_brl", "Brightness", lbl_st)
+                            v.row("lk_brc", ui.Box { gap: 5.0, w: .Hug }) { mut v =>
+                                themed_chip(mut v, "bm_s", "System", bmode is .System, .SetThemeMode(.System), rad, pal)
+                                themed_chip(mut v, "bm_d", "Dark", bmode is .Dark, .SetThemeMode(.Dark), rad, pal)
+                                themed_chip(mut v, "bm_l", "Light", bmode is .Light, .SetThemeMode(.Light), rad, pal)
+                            }
+                        }
+                        v.row("lk_rd", ui.Box { gap: 8.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+                            v.text("lk_rdl", "Corner radius: ${s.settings.corner_radius} px", lbl_st)
+                            ui.kit.slider(mut v, "sl_rad", "Corner radius", rad, ui.kit.SliderSpec { min: 0.0, max: 20.0, step: 1.0, width: 200.0 }, pal.ui_theme, { val => .SetCornerRadius(val.to_i32()) })
+                        }
+                        themed_toggle(mut v, "t_brand", "Brand colors", s.settings.brand_colors, .ToggleBrandColors, pal)
+                        themed_toggle(mut v, "t_lred", "Auto red below 20%", s.settings.auto_low_red, .ToggleAutoLowRed, pal)
+                        themed_toggle(mut v, "t_back", "Show subtle backing pill behind taskbar strip", s.settings.show_strip_backing, .ToggleStripBacking, pal)
+                        themed_toggle(mut v, "t_bup", "Show thin level bar under percentage", s.settings.show_bar_under_pct, .ToggleBarUnderPct, pal)
+                        themed_toggle(mut v, "t_glow", "Soft icon glow", s.settings.icon_glow_global, .ToggleIconGlow, pal)
+                    }
+                }
+                .Position => {
+                    let tp = taskbar_pos_from_code(s.settings.taskbar_pos_code)
+                    let ord = tray_order_from_code(s.settings.tray_order_code)
+                    v.col("pg_pos", ui.Box { gap: 11.0, w: .Fill, style: sec_st }) { mut v =>
+                        v.label_styled("Taskbar Position", h_st)
+                        v.row("ps_p", ui.Box { gap: 8.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+                            v.text("ps_pl", "Dock location", lbl_st)
+                            v.row("ps_pc", ui.Box { gap: 5.0, w: .Hug }) { mut v =>
+                                themed_chip(mut v, "tp_r", "Near Tray", tp is .NearTray, .SetTaskbarPos(.NearTray), rad, pal)
+                                themed_chip(mut v, "tp_c", "Center", tp is .Center, .SetTaskbarPos(.Center), rad, pal)
+                                themed_chip(mut v, "tp_l", "Left", tp is .Left, .SetTaskbarPos(.Left), rad, pal)
+                            }
+                        }
+                        v.row("ps_o", ui.Box { gap: 8.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+                            v.text("ps_ol", "Horizontal shift (X): ${s.settings.taskbar_offset_px} px", lbl_st)
+                            ui.kit.slider(mut v, "sl_off", "Horizontal shift", s.settings.taskbar_offset_px.to_f32(), ui.kit.SliderSpec { min: 0.0, max: 600.0, step: 4.0, width: 200.0 }, pal.ui_theme, { val => .SetTaskbarOffset(val.to_i32()) })
+                        }
+                        v.row("ps_oy", ui.Box { gap: 8.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+                            v.text("ps_oyl", "Vertical shift (Y): ${s.settings.taskbar_offset_y} px", lbl_st)
+                            ui.kit.slider(mut v, "sl_offy", "Vertical shift", s.settings.taskbar_offset_y.to_f32(), ui.kit.SliderSpec { min: -20.0, max: 20.0, step: 1.0, width: 200.0 }, pal.ui_theme, { val => .SetTaskbarOffsetY(val.to_i32()) })
+                        }
+                        v.row("ps_gp", ui.Box { gap: 8.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+                            v.text("ps_gpl", "Icon spacing (gap): ${s.settings.taskbar_gap_px} px", lbl_st)
+                            ui.kit.slider(mut v, "sl_gap", "Icon spacing", s.settings.taskbar_gap_px.to_f32(), ui.kit.SliderSpec { min: 0.0, max: 24.0, step: 1.0, width: 200.0 }, pal.ui_theme, { val => .SetTaskbarGap(val.to_i32()) })
+                        }
+                        v.row("ps_sz", ui.Box { gap: 8.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+                            v.text("ps_szl", "Icon size: ${s.settings.taskbar_icon_size} px", lbl_st)
+                            ui.kit.slider(mut v, "sl_isz", "Icon size", s.settings.taskbar_icon_size.to_f32(), ui.kit.SliderSpec { min: 22.0, max: 60.0, step: 1.0, width: 200.0 }, pal.ui_theme, { val => .SetTaskbarIconSize(val.to_i32()) })
+                        }
+                        v.row("ps_ord", ui.Box { gap: 8.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+                            v.text("ps_ordl", "Device order", lbl_st)
+                            v.row("ps_ordc", ui.Box { gap: 5.0, w: .Hug }) { mut v =>
+                                themed_chip(mut v, "or_0", "H · M · K", ord is .HeadsetFirst, .SetTrayOrder(.HeadsetFirst), rad, pal)
+                                themed_chip(mut v, "or_1", "M · K · H", ord is .MouseFirst, .SetTrayOrder(.MouseFirst), rad, pal)
+                                themed_chip(mut v, "or_2", "K · M · H", ord is .KeyboardFirst, .SetTrayOrder(.KeyboardFirst), rad, pal)
+                            }
+                        }
+                        themed_toggle(mut v, "t_lck", "Lock strip position (disable Alt+Drag)", s.settings.taskbar_locked, .ToggleTaskbarLocked, pal)
+                        themed_toggle(mut v, "t_hin", "Hide inactive / unpaired devices", s.settings.hide_inactive, .ToggleHideInactive, pal)
+                        v.text("ps_tip", "Tip: Hold Alt and drag the battery strip directly along your taskbar when unlocked.", note_st)
+                    }
+                }
+                .Alerts => {
+                    v.col("pg_alrt", ui.Box { gap: 11.0, w: .Fill, style: sec_st }) { mut v =>
+                        v.label_styled("Smart Battery Alerts", h_st)
+                        v.row("al_def", ui.Box { gap: 6.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+                            v.text("al_defl", "Default threshold", lbl_st)
+                            v.row("al_dc", ui.Box { gap: 4.0, w: .Hug }) { mut v =>
+                                themed_chip(mut v, "da_10", "10%", s.settings.default_alert_pct == 10, .SetDefaultAlert(10), rad, pal)
+                                themed_chip(mut v, "da_15", "15%", s.settings.default_alert_pct == 15, .SetDefaultAlert(15), rad, pal)
+                                themed_chip(mut v, "da_20", "20%", s.settings.default_alert_pct == 20, .SetDefaultAlert(20), rad, pal)
+                                themed_chip(mut v, "da_25", "25%", s.settings.default_alert_pct == 25, .SetDefaultAlert(25), rad, pal)
+                                themed_chip(mut v, "da_30", "30%", s.settings.default_alert_pct == 30, .SetDefaultAlert(30), rad, pal)
+                            }
+                        }
+                        v.row("al_cl", ui.Box { gap: 6.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+                            v.text("al_cll", "Unplug-to-save charge limit", lbl_st)
+                            v.row("al_cc", ui.Box { gap: 4.0, w: .Hug }) { mut v =>
+                                themed_chip(mut v, "cl_0", "Off", s.settings.charge_limit_pct == 0, .SetChargeLimit(0), rad, pal)
+                                themed_chip(mut v, "cl_80", "80%", s.settings.charge_limit_pct == 80, .SetChargeLimit(80), rad, pal)
+                                themed_chip(mut v, "cl_85", "85%", s.settings.charge_limit_pct == 85, .SetChargeLimit(85), rad, pal)
+                                themed_chip(mut v, "cl_90", "90%", s.settings.charge_limit_pct == 90, .SetChargeLimit(90), rad, pal)
+                            }
+                        }
+                        themed_toggle(mut v, "t_tier", "Tiered alerts (threshold, 10% critical, 5% emergency)", s.settings.tiered_alerts, .ToggleTieredAlerts, pal)
+                        themed_toggle(mut v, "t_full", "Notify when fully charged (100%)", s.settings.notify_fully_charged, .ToggleNotifyCharged, pal)
+                        themed_toggle(mut v, "t_dup", "Prevent duplicate alerts until battery recovers", s.settings.prevent_duplicate_alerts, .TogglePreventDuplicates, pal)
+                        v.text("al_note", "Matches BatteryHub alert policy: alerts re-arm on charging or +10% recovery.", note_st)
+                    }
+                }
+                .Overlay => {
+                    let oc = overlay_corner_from_code(s.settings.game_overlay_corner)
+                    v.col("pg_ov", ui.Box { gap: 11.0, w: .Fill, style: sec_st }) { mut v =>
+                        v.label_styled("Floating Game Overlay HUD", h_st)
+                        themed_toggle(mut v, "t_gov", "Enable click-through floating HUD", s.settings.game_overlay_enabled, .ToggleGameOverlay, pal)
+                        v.row("ov_c", ui.Box { gap: 6.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+                            v.text("ov_cl", "Screen corner", lbl_st)
+                            v.row("ov_cc", ui.Box { gap: 4.0, w: .Hug }) { mut v =>
+                                themed_chip(mut v, "oc_tl", "Top L", oc is .TopLeft, .SetGameOverlayCorner(.TopLeft), rad, pal)
+                                themed_chip(mut v, "oc_tr", "Top R", oc is .TopRight, .SetGameOverlayCorner(.TopRight), rad, pal)
+                                themed_chip(mut v, "oc_bl", "Bot L", oc is .BottomLeft, .SetGameOverlayCorner(.BottomLeft), rad, pal)
+                                themed_chip(mut v, "oc_br", "Bot R", oc is .BottomRight, .SetGameOverlayCorner(.BottomRight), rad, pal)
+                            }
+                        }
+                        v.row("ov_op", ui.Box { gap: 8.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+                            v.text("ov_opl", "Opacity: ${s.settings.game_overlay_opacity}%", lbl_st)
+                            ui.kit.slider(mut v, "sl_gop", "Opacity", s.settings.game_overlay_opacity.to_f32(), ui.kit.SliderSpec { min: 40.0, max: 100.0, step: 5.0, width: 190.0 }, pal.ui_theme, { val => .SetGameOverlayOpacity(val.to_i32()) })
+                        }
+                        themed_toggle(mut v, "t_gol", "Show only low devices (< 20%)", s.settings.game_overlay_low_only, .ToggleGameOverlayLowOnly, pal)
+                        v.text("ov_tip", "Never steals focus or blocks mouse clicks. Toggle anytime with Ctrl+Alt+G.", note_st)
+                    }
+                }
+                .Sound => {
+                    let mic_lbl = if s.mic_muted == 1 {
+                        "Mic: Muted (click to unmute)"
+                    } else if s.mic_muted == 0 {
+                        "Mic: Live (click to mute)"
+                    } else {
+                        "Mic: Unavailable"
+                    }
+                    v.col("pg_snd", ui.Box { gap: 11.0, w: .Fill, style: sec_st }) { mut v =>
+                        v.label_styled("Sound, Mic & Global Shortcuts", h_st)
+                        themed_toggle(mut v, "t_asnd", "Play Windows warning sound on low battery", s.settings.alert_sound, .ToggleAlertSound, pal)
+                        themed_toggle(mut v, "t_hk", "Enable global hotkeys", s.settings.hotkeys_enabled, .ToggleHotkeys, pal)
+                        v.row("snd_mic", ui.Box { gap: 8.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+                            v.text("snd_micl", "Default microphone (CoreAudio)", lbl_st)
+                            themed_chip(mut v, "btn_mic", mic_lbl, s.mic_muted == 1, .ToggleMicMute, rad, pal)
+                        }
+                        ui.kit.divider_h(mut v, "hk_div", pal.ui_theme)
+                        v.text("hk_1", "Ctrl + Alt + B   —   Show / Hide Dashboard", lbl_st)
+                        v.text("hk_2", "Ctrl + Alt + R   —   Refresh All Devices", lbl_st)
+                        v.text("hk_3", "Ctrl + Alt + G   —   Toggle Game Overlay HUD", lbl_st)
+                        v.text("hk_4", "Ctrl + Alt + M   —   Toggle Microphone Mute", lbl_st)
+                    }
+                }
+                .General => {
+                    let poll = poll_interval_from_ms(s.settings.poll_interval_ms)
+                    let ret = retention_from_days(s.settings.retention_days)
+                    v.col("pg_gen", ui.Box { gap: 11.0, w: .Fill, style: sec_st }) { mut v =>
+                        v.label_styled("General & Data", h_st)
+                        themed_toggle(mut v, "t_start", "Start automatically with Windows", s.settings.start_with_windows, .ToggleStartup, pal)
+                        themed_toggle(mut v, "t_min", "Keep taskbar strip running when closing window", s.settings.minimize_to_tray, .ToggleMinimizeToTray, pal)
+                        v.row("gn_p", ui.Box { gap: 6.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+                            v.text("gn_pl", "Polling interval", lbl_st)
+                            v.row("gn_pc", ui.Box { gap: 4.0, w: .Hug }) { mut v =>
+                                themed_chip(mut v, "p_30", "30s", poll is .Sec30, .SetPollInterval(.Sec30), rad, pal)
+                                themed_chip(mut v, "p_1m", "1m", poll is .Min1, .SetPollInterval(.Min1), rad, pal)
+                                themed_chip(mut v, "p_2m", "2m", poll is .Min2, .SetPollInterval(.Min2), rad, pal)
+                                themed_chip(mut v, "p_5m", "5m", poll is .Min5, .SetPollInterval(.Min5), rad, pal)
+                                themed_chip(mut v, "p_10m", "10m", poll is .Min10, .SetPollInterval(.Min10), rad, pal)
+                            }
+                        }
+                        v.row("gn_r", ui.Box { gap: 6.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+                            v.text("gn_rl", "History retention", lbl_st)
+                            v.row("gn_rc", ui.Box { gap: 4.0, w: .Hug }) { mut v =>
+                                themed_chip(mut v, "r_1d", "1d", ret is .Day1, .SetRetention(.Day1), rad, pal)
+                                themed_chip(mut v, "r_7d", "7d", ret is .Day7, .SetRetention(.Day7), rad, pal)
+                                themed_chip(mut v, "r_14d", "14d", ret is .Day14, .SetRetention(.Day14), rad, pal)
+                                themed_chip(mut v, "r_30d", "30d", ret is .Day30, .SetRetention(.Day30), rad, pal)
+                            }
+                        }
+                        v.row("gn_acts", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                            themed_chip(mut v, "act_exp", "Export status.json", false, .ExportStatus, rad, pal)
+                            themed_chip(mut v, "act_dir", "Open Data Folder", false, .OpenDataFolder, rad, pal)
+                            themed_chip(mut v, "act_clr", "Clear History", false, .ClearHistory, rad, pal)
+                        }
+                        if s.status_notice.len() > 0 {
+                            v.text("gn_note", s.status_notice, note_st)
+                        }
+                    }
+                }
+                .Help => {
+                    v.col("pg_hlp", ui.Box { gap: 10.0, w: .Fill, style: sec_st }) { mut v =>
+                        v.row("hlp_hdr", ui.Box { gap: 8.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+                            v.label_styled("Diagnostics & Supported Hardware", h_st)
+                            v.row("hlp_bt", ui.Box { gap: 6.0, w: .Hug }) { mut v =>
+                                themed_chip(mut v, "hb_rf", "Refresh Log", false, .RefreshLog, rad, pal)
+                                themed_chip(mut v, "hb_rs", "Reset Settings", false, .ResetSettings, rad, pal)
+                            }
+                        }
+                        v.text("hlp_d1", "HyperX Cloud Stinger 2 Wireless — USB HID 03F0:0D93 (max 1 auto-poll/min)", lbl_st)
+                        v.text("hlp_d2", "Logitech G305 — LIGHTSPEED HID++ 2.0 046D:C53F", lbl_st)
+                        v.text("hlp_d3", "AULA F75 — 2.4 GHz USB HID 3554:FA09 (checksum verified) + BT fallback", lbl_st)
+                        ui.kit.divider_h(mut v, "hlp_div", pal.ui_theme)
+                        v.text("hlp_log", if s.recent_log.len() > 0 { s.recent_log } else { "Click Refresh Log to view monitor.log" }, note_st)
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn draw_main_window(s: AppState, mut v: ui.View<Msg>) {
+    let pal = palette_for_settings(s.settings, s.win_is_light)
+
+    let online: u64 = 0
+    let sum_pct: i32 = 0
+    let low_n: u64 = 0
+    if s.headset.reading.conn is .Connected && s.headset.reading.percent >= 0 {
+        online += 1; sum_pct += s.headset.reading.percent
+        if !s.headset.reading.charging && s.headset.reading.percent < s.settings.headset.threshold_pct { low_n += 1 }
+    }
+    if s.mouse.reading.conn is .Connected && s.mouse.reading.percent >= 0 {
+        online += 1; sum_pct += s.mouse.reading.percent
+        if !s.mouse.reading.charging && s.mouse.reading.percent < s.settings.mouse.threshold_pct { low_n += 1 }
+    }
+    if s.keyboard.reading.conn is .Connected && s.keyboard.reading.percent >= 0 {
+        online += 1; sum_pct += s.keyboard.reading.percent
+        if !s.keyboard.reading.charging && s.keyboard.reading.percent < s.settings.keyboard.threshold_pct { low_n += 1 }
+    }
+    let summary_txt = if online == 0 {
+        "Waiting for wireless receivers"
+    } else if low_n > 0 {
+        "${online} of 3 connected · Avg ${sum_pct / online.to_i32()}% · ${low_n} low"
+    } else {
+        "${online} of 3 connected · Avg ${sum_pct / online.to_i32()}%"
+    }
+
+    let root_st = v.style(ui.Style { bg: .Some(pal.bg) })
+    let toolbar_st = v.style(ui.Style {
+        bg: .Some(pal.toolbar),
+        border: .Some(pal.border),
+        border_w: 2.0,
+        pad: ui.Insets.xy(20.0, 12.0),
+        shadow_blur: 0.0,
+        shadow_dy: 3.0,
+        shadow_alpha: if pal.is_dark { 0.70 } else { 0.75 },
+    })
+    let title_st = v.style(ui.Style { color: .Some(pal.text_primary), font: ui.Font { size_pt: 17.5 } })
+    let summary_st = v.style(ui.Style {
+        color: .Some(if low_n > 0 { pal.danger } else { pal.text_muted }),
+        font: ui.Font { size_pt: 11.5, tabular_digits: true },
+    })
+    let rad = s.settings.corner_radius.to_f32()
+
+    v.col("root", ui.Box { gap: 0.0, w: .Fill, h: .Fill, style: root_st }) { mut v =>
+        v.row("top_bar", ui.Box { gap: 12.0, w: .Fill, align: .Center, justify: .SpaceBetween, style: toolbar_st }) { mut v =>
+            v.row("tb_brand", ui.Box { gap: 10.0, w: .Hug, align: .Center }) { mut v =>
+                v.canvas_static("app_logo", ui.Size { w: 32.0, h: 32.0 }) { mut ctx =>
+                    paint_app_logo(mut ctx, pal)
+                }
+                v.col("tb_title", ui.Box { gap: 1.0, w: .Hug }) { mut v =>
+                    v.label_styled("Battery Monitor", title_st)
+                    v.text("tb_sum", summary_txt, summary_st)
+                }
+            }
+            v.row("nav_chips", ui.Box { gap: 6.0, w: .Hug, align: .Center }) { mut v =>
+                themed_chip(mut v, "nv_dash", "Dashboard", s.tab is .Dashboard, .SwitchTab(.Dashboard), rad, pal)
+                themed_chip(mut v, "nv_ana", "Analytics", s.tab is .Analytics, .SwitchTab(.Analytics), rad, pal)
+                themed_chip(mut v, "nv_set", "Settings", s.tab is .Settings, .SwitchTab(.Settings), rad, pal)
+            }
+            v.row("top_btns", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                themed_chip(mut v, "b_ref_all", "Refresh", true, .RefreshAll, rad, pal)
+                themed_chip(mut v, "b_hide", "Tray", false, .HideToTray, rad, pal)
+            }
+        }
+
+        v.col("content", ui.Box { gap: 14.0, w: .Fill, h: .Fill, pad: ui.Insets.xy(18.0, 14.0) }) { mut v =>
+            match s.tab {
+                .Dashboard => draw_dashboard_tab(mut v, s, pal)
+                .Analytics => draw_analytics_tab(mut v, s, pal)
+                .Settings => draw_settings_tab(mut v, s, pal)
+            }
+        }
+    }
+}

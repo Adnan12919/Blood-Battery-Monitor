@@ -1,0 +1,1032 @@
+namespace battery_monitor
+
+pub const DEV_COUNT: u64 = 3
+pub const FRAME_LEN: u64 = 20
+
+pub const ACTION_NONE: i32 = 0
+pub const ACTION_SHOW_DASH: i32 = 1
+pub const ACTION_SHOW_STAT: i32 = 2
+pub const ACTION_SHOW_SET: i32 = 3
+pub const ACTION_REFRESH: i32 = 4
+pub const ACTION_EXIT: i32 = 5
+pub const ACTION_THEME_BASE: i32 = 20   // 20..25 = ColorTheme presets
+pub const ACTION_POS_BASE: i32 = 30     // 30..32 = TaskbarPos presets
+pub const ACTION_STYLE_BASE: i32 = 40   // 40..42 = TrayStyle presets
+pub const ACTION_ISTYLE_BASE: i32 = 50  // 50..52 = IconStyle presets
+pub const ACTION_ICOLOR_BASE: i32 = 60  // 60..66 legacy
+pub const ACTION_H_COLOR_BASE: i32 = 70 // 70..77 Headset icon color
+pub const ACTION_M_COLOR_BASE: i32 = 80 // 80..87 Mouse icon color
+pub const ACTION_K_COLOR_BASE: i32 = 90 // 90..97 Keyboard icon color
+pub const ACTION_HK_DASH: i32 = 101     // Ctrl+Alt+B
+pub const ACTION_HK_REFRESH: i32 = 102  // Ctrl+Alt+R
+pub const ACTION_HK_OVERLAY: i32 = 103  // Ctrl+Alt+G
+pub const ACTION_STRIP_DRAG: i32 = 104  // Taskbar strip dragged to new offset
+pub const ACTION_HK_MIC: i32 = 105      // Ctrl+Alt+M toggle mic mute
+
+pub const TRAY_STATE_OK: i32 = 0
+pub const TRAY_STATE_DISCONNECTED: i32 = 1
+pub const TRAY_STATE_UNAVAILABLE: i32 = 2
+pub const TRAY_STATE_CHARGING: i32 = 3
+pub const TRAY_STATE_DISABLED: i32 = 4
+
+@derive(Copy, Eq)
+pub enum DeviceKind {
+    Headset
+    Mouse
+    Keyboard
+}
+
+pub fn device_id(k: DeviceKind) -> i32 {
+    match k {
+        .Headset => 0
+        .Mouse => 1
+        .Keyboard => 2
+    }
+}
+
+pub fn device_kind_from_id(id: i32) -> Option<DeviceKind> {
+    match id {
+        0 => .Some(.Headset)
+        1 => .Some(.Mouse)
+        2 => .Some(.Keyboard)
+        _ => .None
+    }
+}
+
+pub fn device_name(k: DeviceKind) -> str {
+    match k {
+        .Headset => "HyperX Cloud Stinger 2 Wireless"
+        .Mouse => "Logitech G305"
+        .Keyboard => "AULA F75"
+    }
+}
+
+pub fn device_short_name(k: DeviceKind) -> str {
+    match k {
+        .Headset => "Cloud Stinger 2"
+        .Mouse => "Logitech G305"
+        .Keyboard => "AULA F75"
+    }
+}
+
+pub fn device_model_line(k: DeviceKind) -> str {
+    match k {
+        .Headset => "Wireless Headset · 03F0:0D93"
+        .Mouse => "LIGHTSPEED Mouse · 046D:C53F"
+        .Keyboard => "75% Wireless Keyboard · 3554:FA09"
+    }
+}
+
+pub fn device_category(k: DeviceKind) -> str {
+    match k {
+        .Headset => "Headphones"
+        .Mouse => "Mouse"
+        .Keyboard => "Keyboard"
+    }
+}
+
+/// Official BatteryHub `src/brands.cpp` brand shades (dark & light taskbar!).
+pub fn device_brand_rgb(k: DeviceKind) -> u32 {
+    match k {
+        .Headset => 0xE8233F  // HyperX official (#E8233F)
+        .Mouse => 0x00B8FC    // Logitech G official (#00B8FC)
+        .Keyboard => 0x9D6BFF // Violet accent (#9D6BFF)
+    }
+}
+
+pub fn device_brand_rgb_for_mode(k: DeviceKind, is_dark: bool) -> u32 {
+    if is_dark {
+        device_brand_rgb(k)
+    } else {
+        match k {
+            .Headset => 0xC8102E  // HyperX light-taskbar shade
+            .Mouse => 0x0078B4    // Logitech G light-taskbar shade
+            .Keyboard => 0x6A2BD9 // Violet light-taskbar shade
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ui.Choice Enums for Blood's native ui.kit.segments_of component API
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+pub enum TrayStyle {
+    Ring
+    Bar
+    Percent
+}
+
+pub fn tray_style_code(s: TrayStyle) -> i32 {
+    match s {
+        .Ring => 0
+        .Bar => 1
+        .Percent => 2
+    }
+}
+
+pub fn tray_style_from_code(c: i32) -> TrayStyle {
+    match c {
+        1 => .Bar
+        2 => .Percent
+        _ => .Ring
+    }
+}
+
+impl ui.Choice for TrayStyle {
+    pub fn count() -> u64 { 3 }
+    pub fn index(v: TrayStyle) -> u64 {
+        match v {
+            .Ring => 0
+            .Bar => 1
+            .Percent => 2
+        }
+    }
+    pub fn from_index(index: u64) -> Option<TrayStyle> {
+        match index {
+            0 => .Some(.Ring)
+            1 => .Some(.Bar)
+            2 => .Some(.Percent)
+            _ => .None
+        }
+    }
+    pub fn label(index: u64) -> str {
+        match index {
+            0 => "Ring"
+            1 => "Bar"
+            2 => "Percent"
+            _ => "Ring"
+        }
+    }
+}
+
+@derive(Copy, Eq)
+pub enum ThemeMode {
+    System
+    Dark
+    Light
+}
+
+impl ui.Choice for ThemeMode {
+    pub fn count() -> u64 { 3 }
+    pub fn index(v: ThemeMode) -> u64 {
+        match v {
+            .System => 0
+            .Dark => 1
+            .Light => 2
+        }
+    }
+    pub fn from_index(index: u64) -> Option<ThemeMode> {
+        match index {
+            0 => .Some(.System)
+            1 => .Some(.Dark)
+            2 => .Some(.Light)
+            _ => .None
+        }
+    }
+    pub fn label(index: u64) -> str {
+        match index {
+            0 => "System"
+            1 => "Dark"
+            2 => "Light"
+            _ => "System"
+        }
+    }
+}
+
+@derive(Copy, Eq)
+pub enum PollInterval {
+    Sec30
+    Min1
+    Min2
+    Min5
+    Min10
+}
+
+pub fn poll_interval_ms(p: PollInterval) -> i32 {
+    match p {
+        .Sec30 => 30000
+        .Min1 => 60000
+        .Min2 => 120000
+        .Min5 => 300000
+        .Min10 => 600000
+    }
+}
+
+pub fn poll_interval_from_ms(ms: i32) -> PollInterval {
+    if ms <= 30000 {
+        .Sec30
+    } else if ms <= 60000 {
+        .Min1
+    } else if ms <= 120000 {
+        .Min2
+    } else if ms <= 300000 {
+        .Min5
+    } else {
+        .Min10
+    }
+}
+
+impl ui.Choice for PollInterval {
+    pub fn count() -> u64 { 5 }
+    pub fn index(v: PollInterval) -> u64 {
+        match v {
+            .Sec30 => 0
+            .Min1 => 1
+            .Min2 => 2
+            .Min5 => 3
+            .Min10 => 4
+        }
+    }
+    pub fn from_index(index: u64) -> Option<PollInterval> {
+        match index {
+            0 => .Some(.Sec30)
+            1 => .Some(.Min1)
+            2 => .Some(.Min2)
+            3 => .Some(.Min5)
+            4 => .Some(.Min10)
+            _ => .None
+        }
+    }
+    pub fn label(index: u64) -> str {
+        match index {
+            0 => "30s"
+            1 => "1m"
+            2 => "2m"
+            3 => "5m"
+            4 => "10m"
+            _ => "1m"
+        }
+    }
+}
+
+@derive(Copy, Eq)
+pub enum GraphRange {
+    Hour1
+    Hour6
+    Hour24
+    Day7
+}
+
+pub fn graph_range_seconds(r: GraphRange) -> i64 {
+    match r {
+        .Hour1 => 3600
+        .Hour6 => 21600
+        .Hour24 => 86400
+        .Day7 => 604800
+    }
+}
+
+impl ui.Choice for GraphRange {
+    pub fn count() -> u64 { 4 }
+    pub fn index(v: GraphRange) -> u64 {
+        match v {
+            .Hour1 => 0
+            .Hour6 => 1
+            .Hour24 => 2
+            .Day7 => 3
+        }
+    }
+    pub fn from_index(index: u64) -> Option<GraphRange> {
+        match index {
+            0 => .Some(.Hour1)
+            1 => .Some(.Hour6)
+            2 => .Some(.Hour24)
+            3 => .Some(.Day7)
+            _ => .None
+        }
+    }
+    pub fn label(index: u64) -> str {
+        match index {
+            0 => "1h"
+            1 => "6h"
+            2 => "24h"
+            3 => "7d"
+            _ => "6h"
+        }
+    }
+}
+
+@derive(Copy, Eq)
+pub enum RetentionDays {
+    Day1
+    Day7
+    Day14
+    Day30
+}
+
+pub fn retention_seconds(r: RetentionDays) -> i64 {
+    match r {
+        .Day1 => 86400
+        .Day7 => 604800
+        .Day14 => 1209600
+        .Day30 => 2592000
+    }
+}
+
+pub fn retention_days_val(r: RetentionDays) -> i32 {
+    match r {
+        .Day1 => 1
+        .Day7 => 7
+        .Day14 => 14
+        .Day30 => 30
+    }
+}
+
+pub fn retention_from_days(d: i32) -> RetentionDays {
+    if d <= 1 {
+        .Day1
+    } else if d <= 7 {
+        .Day7
+    } else if d <= 14 {
+        .Day14
+    } else {
+        .Day30
+    }
+}
+
+impl ui.Choice for RetentionDays {
+    pub fn count() -> u64 { 4 }
+    pub fn index(v: RetentionDays) -> u64 {
+        match v {
+            .Day1 => 0
+            .Day7 => 1
+            .Day14 => 2
+            .Day30 => 3
+        }
+    }
+    pub fn from_index(index: u64) -> Option<RetentionDays> {
+        match index {
+            0 => .Some(.Day1)
+            1 => .Some(.Day7)
+            2 => .Some(.Day14)
+            3 => .Some(.Day30)
+            _ => .None
+        }
+    }
+    pub fn label(index: u64) -> str {
+        match index {
+            0 => "1d"
+            1 => "7d"
+            2 => "14d"
+            3 => "30d"
+            _ => "7d"
+        }
+    }
+}
+
+@derive(Copy, Eq)
+pub enum ColorPreset {
+    Slate
+    Emerald
+    Ocean
+    Crimson
+    Violet
+    Amber
+}
+
+pub fn color_preset_rgb(c: ColorPreset) -> u32 {
+    match c {
+        .Slate => 0xD4BE98
+        .Emerald => 0xA9B665
+        .Ocean => 0x7DAEA3
+        .Crimson => 0xEA6962
+        .Violet => 0xD3869B
+        .Amber => 0xD8A657
+    }
+}
+
+pub fn color_preset_from_code(v: i32) -> ColorPreset {
+    match v {
+        1 => .Emerald
+        2 => .Ocean
+        3 => .Crimson
+        4 => .Violet
+        5 => .Amber
+        _ => .Slate
+    }
+}
+
+pub fn color_preset_code(c: ColorPreset) -> i32 {
+    match c {
+        .Slate => 0
+        .Emerald => 1
+        .Ocean => 2
+        .Crimson => 3
+        .Violet => 4
+        .Amber => 5
+    }
+}
+
+impl ui.Choice for ColorPreset {
+    pub fn count() -> u64 { 6 }
+    pub fn index(v: ColorPreset) -> u64 { color_preset_code(v).to_u64() }
+    pub fn from_index(index: u64) -> Option<ColorPreset> {
+        match index {
+            0 => .Some(.Slate)
+            1 => .Some(.Emerald)
+            2 => .Some(.Ocean)
+            3 => .Some(.Crimson)
+            4 => .Some(.Violet)
+            5 => .Some(.Amber)
+            _ => .None
+        }
+    }
+    pub fn label(index: u64) -> str {
+        match index {
+            0 => "Slate"
+            1 => "Green"
+            2 => "Blue"
+            3 => "Red"
+            4 => "Violet"
+            5 => "Amber"
+            _ => "Slate"
+        }
+    }
+}
+
+@derive(Copy, Eq)
+pub enum NavTab {
+    Dashboard
+    Analytics
+    Settings
+}
+
+impl ui.Choice for NavTab {
+    pub fn count() -> u64 { 3 }
+    pub fn index(v: NavTab) -> u64 {
+        match v {
+            .Dashboard => 0
+            .Analytics => 1
+            .Settings => 2
+        }
+    }
+    pub fn from_index(index: u64) -> Option<NavTab> {
+        match index {
+            0 => .Some(.Dashboard)
+            1 => .Some(.Analytics)
+            2 => .Some(.Settings)
+            _ => .None
+        }
+    }
+    pub fn label(index: u64) -> str {
+        match index {
+            0 => "Dashboard"
+            1 => "Analytics"
+            2 => "Settings"
+            _ => "Dashboard"
+        }
+    }
+}
+
+@derive(Copy, Eq)
+pub enum TrayOrderPreset {
+    HeadsetFirst
+    MouseFirst
+    KeyboardFirst
+}
+
+pub fn tray_order_tuple(p: TrayOrderPreset) -> (i32, i32, i32) {
+    match p {
+        .HeadsetFirst => (0, 1, 2)
+        .MouseFirst => (1, 2, 0)
+        .KeyboardFirst => (2, 1, 0)
+    }
+}
+
+pub fn tray_order_code(p: TrayOrderPreset) -> i32 {
+    match p {
+        .HeadsetFirst => 0
+        .MouseFirst => 1
+        .KeyboardFirst => 2
+    }
+}
+
+pub fn tray_order_from_code(c: i32) -> TrayOrderPreset {
+    match c {
+        1 => .MouseFirst
+        2 => .KeyboardFirst
+        _ => .HeadsetFirst
+    }
+}
+
+impl ui.Choice for TrayOrderPreset {
+    pub fn count() -> u64 { 3 }
+    pub fn index(v: TrayOrderPreset) -> u64 { tray_order_code(v).to_u64() }
+    pub fn from_index(index: u64) -> Option<TrayOrderPreset> {
+        match index {
+            0 => .Some(.HeadsetFirst)
+            1 => .Some(.MouseFirst)
+            2 => .Some(.KeyboardFirst)
+            _ => .None
+        }
+    }
+    pub fn label(index: u64) -> str {
+        match index {
+            0 => "H · M · K"
+            1 => "M · K · H"
+            2 => "K · M · H"
+            _ => "H · M · K"
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Hardware & State Records
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+pub enum ConnectionState {
+    Pending
+    Connected
+    Disconnected
+    Unavailable
+    Disabled
+}
+
+@derive(Copy, Eq)
+pub enum TransportKind {
+    Unknown
+    UsbHid
+    Bluetooth
+}
+
+@derive(Copy)
+pub struct DeviceReading {
+    pub conn: ConnectionState = .Pending
+    pub transport: TransportKind = .Unknown
+    pub percent: i32 = -1       // 0..100 ONLY when hardware actually reported it
+    pub charging: bool = false
+    pub full: bool = false
+    pub voltage_mv: u32 = 0
+    pub timestamp_s: i64 = 0
+}
+
+@derive(Copy, Eq)
+pub enum SettingsPage {
+    Devices
+    Look
+    Position
+    Alerts
+    Overlay
+    Sound
+    General
+    Help
+}
+
+pub fn settings_page_index(p: SettingsPage) -> u64 {
+    match p {
+        .Devices => 0
+        .Look => 1
+        .Position => 2
+        .Alerts => 3
+        .Overlay => 4
+        .Sound => 5
+        .General => 6
+        .Help => 7
+    }
+}
+
+@derive(Copy, Eq)
+pub enum OverlayCorner {
+    TopLeft
+    TopRight
+    BottomLeft
+    BottomRight
+}
+
+pub fn overlay_corner_code(c: OverlayCorner) -> i32 {
+    match c {
+        .TopLeft => 0
+        .TopRight => 1
+        .BottomLeft => 2
+        .BottomRight => 3
+    }
+}
+
+pub fn overlay_corner_from_code(c: i32) -> OverlayCorner {
+    match c {
+        1 => .TopRight
+        2 => .BottomLeft
+        3 => .BottomRight
+        _ => .TopLeft
+    }
+}
+
+@derive(Copy, Eq)
+pub enum LowAlertKind {
+    None
+    Low
+    Critical
+    Emergency
+}
+
+@derive(Copy, Eq)
+pub struct LowLatch {
+    pub low: bool = false
+    pub critical: bool = false
+    pub emergency: bool = false
+}
+
+@derive(Copy, Eq)
+pub struct ChargedLatch {
+    pub warned: bool = false
+    pub observed_charging: bool = false
+}
+
+@derive(Copy)
+pub struct DeviceState {
+    pub kind: DeviceKind
+    pub reading: DeviceReading = DeviceReading {}
+    pub prev_percent: i32 = -1
+    pub notified_low: bool = false
+    pub low_latch: LowLatch = LowLatch {}
+    pub charged_latch: ChargedLatch = ChargedLatch {}
+    pub limit_warned: bool = false
+    pub alert_count: u32 = 0
+}
+
+@derive(Eq, std.Json)
+pub struct DevicePrefs {
+    pub enabled: bool = true
+    pub tray_visible: bool = true
+    pub notify_enabled: bool = true
+    pub battery_only: bool = false
+    pub glow: bool = false
+    pub threshold_pct: i32 = 20
+    pub warn_level_pct: i32 = 15
+    pub custom_color_code: i32 = 0
+    pub icon_color_code: i32 = 0
+    pub alias: str = ""
+}
+
+@derive(Copy, Eq)
+pub enum IconStyle {
+    Modern
+    New
+    Old
+}
+
+pub fn icon_style_code(s: IconStyle) -> i32 {
+    match s {
+        .Modern => 0
+        .New => 1
+        .Old => 2
+    }
+}
+
+pub fn icon_style_from_code(c: i32) -> IconStyle {
+    match c {
+        1 => .New
+        2 => .Old
+        _ => .Modern
+    }
+}
+
+impl ui.Choice for IconStyle {
+    pub fn count() -> u64 { 3 }
+    pub fn index(v: IconStyle) -> u64 { icon_style_code(v).to_u64() }
+    pub fn from_index(index: u64) -> Option<IconStyle> {
+        match index {
+            0 => .Some(.Modern)
+            1 => .Some(.New)
+            2 => .Some(.Old)
+            _ => .None
+        }
+    }
+    pub fn label(index: u64) -> str {
+        match index {
+            0 => "Modern"
+            1 => "New"
+            2 => "Old"
+            _ => "Modern"
+        }
+    }
+}
+
+@derive(Copy, Eq)
+pub enum ColorTheme {
+    Blood
+    Gruvbox
+    Nord
+    Catppuccin
+    TokyoNight
+    RosePine
+}
+
+pub fn color_theme_code(t: ColorTheme) -> i32 {
+    match t {
+        .Blood => 0
+        .Gruvbox => 1
+        .Nord => 2
+        .Catppuccin => 3
+        .TokyoNight => 4
+        .RosePine => 5
+    }
+}
+
+pub fn color_theme_from_code(c: i32) -> ColorTheme {
+    match c {
+        1 => .Gruvbox
+        2 => .Nord
+        3 => .Catppuccin
+        4 => .TokyoNight
+        5 => .RosePine
+        _ => .Blood
+    }
+}
+
+impl ui.Choice for ColorTheme {
+    pub fn count() -> u64 { 6 }
+    pub fn index(v: ColorTheme) -> u64 { color_theme_code(v).to_u64() }
+    pub fn from_index(index: u64) -> Option<ColorTheme> {
+        match index {
+            0 => .Some(.Blood)
+            1 => .Some(.Gruvbox)
+            2 => .Some(.Nord)
+            3 => .Some(.Catppuccin)
+            4 => .Some(.TokyoNight)
+            5 => .Some(.RosePine)
+            _ => .None
+        }
+    }
+    pub fn label(index: u64) -> str {
+        match index {
+            0 => "Blood"
+            1 => "Gruvbox"
+            2 => "Nord"
+            3 => "Catppuccin"
+            4 => "Tokyo"
+            5 => "Rose Pine"
+            _ => "Blood"
+        }
+    }
+}
+
+@derive(Copy, Eq)
+pub enum TaskbarPos {
+    NearTray
+    Center
+    Left
+}
+
+pub fn taskbar_pos_code(p: TaskbarPos) -> i32 {
+    match p {
+        .NearTray => 0
+        .Center => 1
+        .Left => 2
+    }
+}
+
+pub fn taskbar_pos_from_code(c: i32) -> TaskbarPos {
+    match c {
+        1 => .Center
+        2 => .Left
+        _ => .NearTray
+    }
+}
+
+impl ui.Choice for TaskbarPos {
+    pub fn count() -> u64 { 3 }
+    pub fn index(v: TaskbarPos) -> u64 { taskbar_pos_code(v).to_u64() }
+    pub fn from_index(index: u64) -> Option<TaskbarPos> {
+        match index {
+            0 => .Some(.NearTray)
+            1 => .Some(.Center)
+            2 => .Some(.Left)
+            _ => .None
+        }
+    }
+    pub fn label(index: u64) -> str {
+        match index {
+            0 => "Near Tray"
+            1 => "Center"
+            2 => "Left"
+            _ => "Near Tray"
+        }
+    }
+}
+
+@derive(Copy, Eq)
+pub enum IconColorMode {
+    MatchRing
+    White
+    Red
+    Cyan
+    Green
+    Amber
+    Violet
+    Gold
+}
+
+pub fn icon_color_mode_code(m: IconColorMode) -> i32 {
+    match m {
+        .MatchRing => 0
+        .White => 1
+        .Red => 2
+        .Cyan => 3
+        .Green => 4
+        .Amber => 5
+        .Violet => 6
+        .Gold => 7
+    }
+}
+
+pub fn icon_color_mode_from_code(c: i32) -> IconColorMode {
+    match c {
+        1 => .White
+        2 => .Red
+        3 => .Cyan
+        4 => .Green
+        5 => .Amber
+        6 => .Violet
+        7 => .Gold
+        _ => .MatchRing
+    }
+}
+
+pub fn icon_color_mode_rgb(c: i32, accent_rgb: u32) -> u32 {
+    match c {
+        1 => 0xF5F6F8
+        2 => 0xF02030
+        3 => 0x00C2D1
+        4 => 0x35D88B
+        5 => 0xF59E0B
+        6 => 0xC084FC
+        7 => 0xD8A657
+        _ => accent_rgb
+    }
+}
+
+impl ui.Choice for IconColorMode {
+    pub fn count() -> u64 { 8 }
+    pub fn index(v: IconColorMode) -> u64 { icon_color_mode_code(v).to_u64() }
+    pub fn from_index(index: u64) -> Option<IconColorMode> {
+        match index {
+            0 => .Some(.MatchRing)
+            1 => .Some(.White)
+            2 => .Some(.Red)
+            3 => .Some(.Cyan)
+            4 => .Some(.Green)
+            5 => .Some(.Amber)
+            6 => .Some(.Violet)
+            7 => .Some(.Gold)
+            _ => .None
+        }
+    }
+    pub fn label(index: u64) -> str {
+        match index {
+            0 => "Match"
+            1 => "White"
+            2 => "Red"
+            3 => "Cyan"
+            4 => "Green"
+            5 => "Amber"
+            6 => "Violet"
+            7 => "Gold"
+            _ => "Match"
+        }
+    }
+}
+
+@derive(Eq, std.Json)
+pub struct PersistedSettings {
+    pub tray_style_code: i32 = 0
+    pub icon_style_code: i32 = 0
+    pub icon_color_mode_code: i32 = 0
+    pub corner_radius: i32 = 8
+    pub theme_code: i32 = 0
+    pub color_theme_code: i32 = 0
+    pub theme_accent_code: i32 = 3
+    pub taskbar_pos_code: i32 = 0
+    pub taskbar_offset_px: i32 = 0
+    pub taskbar_offset_y: i32 = 0
+    pub taskbar_gap_px: i32 = 6
+    pub taskbar_icon_size: i32 = 40
+    pub taskbar_locked: bool = false
+    pub show_strip_backing: bool = false
+    pub show_bar_under_pct: bool = false
+    pub icon_glow_global: bool = false
+    pub poll_interval_ms: i32 = 60000
+    pub retention_days: i32 = 7
+    pub graph_range_code: i32 = 1
+    pub default_alert_pct: i32 = 20
+    pub tiered_alerts: bool = true
+    pub notify_fully_charged: bool = true
+    pub charge_limit_pct: i32 = 0
+    pub alert_sound: bool = true
+    pub brand_colors: bool = true
+    pub auto_low_red: bool = true
+    pub prevent_duplicate_alerts: bool = true
+    pub minimize_to_tray: bool = true
+    pub start_with_windows: bool = false
+    pub hide_inactive: bool = true
+    pub game_overlay_enabled: bool = false
+    pub game_overlay_corner: i32 = 1
+    pub game_overlay_opacity: i32 = 90
+    pub game_overlay_low_only: bool = false
+    pub hotkeys_enabled: bool = true
+    pub tray_order_code: i32 = 0
+    pub headset: DevicePrefs = DevicePrefs {}
+    pub mouse: DevicePrefs = DevicePrefs {}
+    pub keyboard: DevicePrefs = DevicePrefs {}
+}
+
+@derive(Copy, Eq, std.Json)
+pub struct HistoryPoint {
+    pub ts: i64
+    pub pct: i32
+    pub charging: bool = false
+}
+
+@derive(Copy)
+pub struct DeviceAnalytics {
+    pub sample_count: u64 = 0
+    pub has_rate: bool = false
+    pub rate_pct_per_hr: f32 = 0.0   // negative = discharging, positive = charging
+    pub has_eta: bool = false
+    pub eta_minutes: i32 = 0
+    pub min_pct: i32 = -1
+    pub max_pct: i32 = -1
+    pub avg_pct: i32 = -1
+}
+
+// ---------------------------------------------------------------------------
+// Win32 Native ABI Service (implemented in native/win32_bridge.c)
+// ---------------------------------------------------------------------------
+
+pub extern service NativeBridge {
+    fn init() -> i32 = "bm_init"
+    fn shutdown() = "bm_shutdown"
+    fn set_main_hwnd(hwnd: u64) = "bm_set_main_hwnd"
+    fn set_overlay_hwnd(hwnd: u64) = "bm_set_overlay_hwnd"
+    fn worker_set_config(interval_ms: i32, en_h: i32, en_m: i32, en_k: i32) = "bm_worker_set_config"
+    fn request_refresh(dev_mask: i32) = "bm_request_refresh"
+    fn get_snapshot_gen() -> i32 = "bm_get_snapshot_gen"
+    fn get_raw_frame(dev_id: i32, mut out_buf: [u8]) -> i32 = "bm_get_raw_frame"
+    fn get_raw_timestamp(dev_id: i32) -> i64 = "bm_get_raw_timestamp"
+    fn get_raw_bt_percent(dev_id: i32) -> i32 = "bm_get_raw_bt_percent"
+    fn get_last_error(dev_id: i32, mut out_buf: [u8]) -> i32 = "bm_get_last_error"
+    fn tray_update(
+        dev_id: i32,
+        visible: i32,
+        style: i32,
+        pct: i32,
+        chg: i32,
+        state_code: i32,
+        accent_rgb: u32,
+        icon_rgb: u32,
+        dark_bg: i32,
+        tip: [u8],
+    ) = "bm_tray_update"
+    fn tray_reorder(o0: i32, o1: i32, o2: i32) = "bm_tray_reorder"
+    fn set_strip_appearance(
+        pos_code: i32,
+        offset_px: i32,
+        offset_y: i32,
+        gap_px: i32,
+        icon_size: i32,
+        icon_style: i32,
+        corner_radius: i32,
+        strip_flags: i32,
+        bg_rgb: u32,
+        hover_rgb: u32,
+        border_rgb: u32,
+        shadow_rgb: u32,
+        text_rgb: u32,
+        track_rgb: u32,
+    ) = "bm_set_strip_appearance"
+    fn get_strip_offset_px() -> i32 = "bm_get_strip_offset_px"
+    fn set_hotkeys_enabled(enabled: i32) = "bm_set_hotkeys_enabled"
+    fn play_alert_sound() = "bm_play_alert_sound"
+    fn open_folder(path: [u8]) = "bm_open_folder"
+    fn get_mic_muted() -> i32 = "bm_get_mic_muted"
+    fn toggle_mic_mute() -> i32 = "bm_toggle_mic_mute"
+    fn update_game_overlay(
+        enabled: i32,
+        corner: i32,
+        opacity_pct: i32,
+        low_only: i32,
+        p0: i32, c0: i32, a0: u32,
+        p1: i32, c1: i32, a1: u32,
+        p2: i32, c2: i32, a2: u32,
+        bg_rgb: u32,
+        border_rgb: u32,
+        text_rgb: u32,
+    ) = "bm_update_game_overlay"
+    fn notify_low(dev_id: i32, title: [u8], body: [u8]) = "bm_notify_low"
+    fn poll_action() -> i32 = "bm_poll_action"
+    fn get_hover_device() -> i32 = "bm_get_hover_device"
+    fn get_hover_anchor() -> i64 = "bm_get_hover_anchor"
+    fn window_show(hwnd: u64) = "bm_window_show"
+    fn window_hide(hwnd: u64) = "bm_window_hide"
+    fn position_overlay(hwnd: u64, ax: i32, ay: i32, w: i32, h: i32, show: i32) = "bm_position_overlay"
+    fn set_window_icon(hwnd: u64, style: i32, pct: i32, accent_rgb: u32, icon_rgb: u32, dark_bg: i32) = "bm_set_window_icon"
+    fn get_windows_light_theme() -> i32 = "bm_get_windows_light_theme"
+    fn get_startup_enabled() -> i32 = "bm_get_startup_enabled"
+    fn set_startup_enabled(enabled: i32) -> i32 = "bm_set_startup_enabled"
+    fn get_unix_time() -> i64 = "bm_get_unix_time"
+    fn get_uptime_ms() -> u64 = "bm_get_uptime_ms"
+    fn is_cursor_over_hwnd(hwnd: u64) -> i32 = "bm_is_cursor_over_hwnd"
+    fn get_work_area(mut out_rect: [i32]) = "bm_get_work_area"
+}

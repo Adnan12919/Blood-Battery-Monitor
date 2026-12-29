@@ -1,0 +1,41 @@
+namespace battery_monitor
+
+test "settings JSON round-trips cleanly and recovers from corrupt input" {
+    let orig = PersistedSettings {
+        tray_style_code: 1,
+        theme_code: 2,
+        poll_interval_ms: 120000,
+        retention_days: 14,
+        brand_colors: true,
+        auto_low_red: true,
+        minimize_to_tray: false,
+        mouse: DevicePrefs { threshold_pct: 15, custom_color_code: 2 },
+    }
+    let json = encode_settings_json(orig)
+    let back = decode_settings_json(json)
+    assert back.tray_style_code == 1
+    assert back.theme_code == 2
+    assert back.poll_interval_ms == 120000
+    assert back.retention_days == 14
+    assert back.brand_colors
+    assert !back.minimize_to_tray
+    assert back.mouse.threshold_pct == 15
+    assert back.mouse.custom_color_code == 2
+
+    let fallback = decode_settings_json("{invalid json")
+    assert fallback.poll_interval_ms == 60000
+    assert fallback.minimize_to_tray
+}
+
+test "history JSON round-trips real samples" {
+    let h = PersistedHistory {
+        headset: [HistoryPoint { ts: 1000, pct: 70 }],
+        mouse: [HistoryPoint { ts: 1000, pct: 90 }],
+        keyboard: [HistoryPoint { ts: 1000, pct: 85 }],
+    }
+    let back = decode_history_json(encode_history_json(h))
+    assert back.headset.len() == 1
+    assert back.headset[0].pct == 70
+    assert back.mouse[0].pct == 90
+    assert back.keyboard[0].pct == 85
+}

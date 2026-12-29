@@ -1,0 +1,255 @@
+namespace battery_monitor
+
+const PI: f32 = 3.14159265
+const TAU: f32 = 6.28318530
+const START_TOP: f32 = -1.57079632
+
+fn fill_rect(mut ctx: ui.canvas.Ctx, x: f32, y: f32, w: f32, h: f32, ink: ui.Color) {
+    let p0 = ui.canvas.Pt.new(x, y)
+    let p1 = ui.canvas.Pt.new(x + w, y)
+    let p2 = ui.canvas.Pt.new(x + w, y + h)
+    let p3 = ui.canvas.Pt.new(x, y + h)
+    ctx.tri_solid(p0, p1, p2, ink, 0)
+    ctx.tri_solid(p0, p2, p3, ink, 0)
+}
+
+fn draw_headset_vec(mut ctx: ui.canvas.Ctx, cx: f32, cy: f32, scale: f32, fg: ui.Color, accent: ui.Color) {
+    let band = ui.canvas.StrokeStyle { width: 2.6 * scale, ink: fg }
+    ctx.arc(ui.canvas.Pt.new(cx, cy + 1.0 * scale), 10.5 * scale, PI, TAU, band)
+
+    fill_rect(mut ctx, cx - 12.2 * scale, cy - 1.5 * scale, 4.8 * scale, 10.6 * scale, fg)
+    fill_rect(mut ctx, cx + 7.4 * scale, cy - 1.5 * scale, 4.8 * scale, 10.6 * scale, fg)
+    fill_rect(mut ctx, cx - 7.6 * scale, cy + 0.4 * scale, 2.0 * scale, 7.2 * scale, accent)
+    fill_rect(mut ctx, cx + 5.6 * scale, cy + 0.4 * scale, 2.0 * scale, 7.2 * scale, accent)
+
+    let mic = ui.canvas.StrokeStyle { width: 1.8 * scale, ink: accent }
+    ctx.line(
+        ui.canvas.Pt.new(cx - 9.8 * scale, cy + 7.8 * scale),
+        ui.canvas.Pt.new(cx - 2.2 * scale, cy + 11.4 * scale),
+        mic,
+    )
+}
+
+fn draw_mouse_vec(mut ctx: ui.canvas.Ctx, cx: f32, cy: f32, scale: f32, fg: ui.Color, accent: ui.Color) {
+    let shell = ui.canvas.StrokeStyle { width: 2.2 * scale, ink: fg }
+    ctx.arc(ui.canvas.Pt.new(cx, cy - 2.6 * scale), 7.6 * scale, PI, TAU, shell)
+    ctx.arc(ui.canvas.Pt.new(cx, cy + 2.6 * scale), 7.6 * scale, 0.0, PI, shell)
+    ctx.line(ui.canvas.Pt.new(cx - 7.6 * scale, cy - 2.6 * scale), ui.canvas.Pt.new(cx - 7.6 * scale, cy + 2.6 * scale), shell)
+    ctx.line(ui.canvas.Pt.new(cx + 7.6 * scale, cy - 2.6 * scale), ui.canvas.Pt.new(cx + 7.6 * scale, cy + 2.6 * scale), shell)
+
+    let seam = ui.canvas.StrokeStyle { width: 1.4 * scale, ink: fg }
+    ctx.line(ui.canvas.Pt.new(cx - 7.2 * scale, cy - 2.2 * scale), ui.canvas.Pt.new(cx + 7.2 * scale, cy - 2.2 * scale), seam)
+    ctx.line(ui.canvas.Pt.new(cx, cy - 10.0 * scale), ui.canvas.Pt.new(cx, cy - 2.2 * scale), seam)
+
+    fill_rect(mut ctx, cx - 1.3 * scale, cy - 7.4 * scale, 2.6 * scale, 4.4 * scale, accent)
+    fill_rect(mut ctx, cx - 1.2 * scale, cy + 2.8 * scale, 2.4 * scale, 2.4 * scale, accent)
+}
+
+fn draw_keyboard_vec(mut ctx: ui.canvas.Ctx, cx: f32, cy: f32, scale: f32, fg: ui.Color, accent: ui.Color) {
+    let frame = ui.canvas.StrokeStyle { width: 2.0 * scale, ink: fg }
+    let x0 = cx - 12.6 * scale
+    let y0 = cy - 7.6 * scale
+    let x1 = cx + 12.6 * scale
+    let y1 = cy + 7.6 * scale
+    ctx.line(ui.canvas.Pt.new(x0, y0), ui.canvas.Pt.new(x1, y0), frame)
+    ctx.line(ui.canvas.Pt.new(x1, y0), ui.canvas.Pt.new(x1, y1), frame)
+    ctx.line(ui.canvas.Pt.new(x1, y1), ui.canvas.Pt.new(x0, y1), frame)
+    ctx.line(ui.canvas.Pt.new(x0, y1), ui.canvas.Pt.new(x0, y0), frame)
+
+    for i in 0..5u64 {
+        let kx = x0 + (2.6 + i.to_f32() * 4.2) * scale
+        fill_rect(mut ctx, kx, y0 + 2.6 * scale, 3.0 * scale, 2.5 * scale, fg)
+    }
+    for i in 0..5u64 {
+        let kx = x0 + (2.6 + i.to_f32() * 4.2) * scale
+        fill_rect(mut ctx, kx, y0 + 6.4 * scale, 3.0 * scale, 2.5 * scale, fg)
+    }
+    fill_rect(mut ctx, x0 + 2.6 * scale, y0 + 10.2 * scale, 3.6 * scale, 2.4 * scale, accent)
+    fill_rect(mut ctx, x0 + 7.4 * scale, y0 + 10.2 * scale, 10.4 * scale, 2.4 * scale, fg)
+    fill_rect(mut ctx, x0 + 19.0 * scale, y0 + 10.2 * scale, 3.6 * scale, 2.4 * scale, accent)
+}
+
+fn draw_device_glyph(mut ctx: ui.canvas.Ctx, kind: DeviceKind, cx: f32, cy: f32, scale: f32, fg: ui.Color, accent: ui.Color) {
+    match kind {
+        .Headset => draw_headset_vec(mut ctx, cx, cy, scale, fg, accent)
+        .Mouse => draw_mouse_vec(mut ctx, cx, cy, scale, fg, accent)
+        .Keyboard => draw_keyboard_vec(mut ctx, cx, cy, scale, fg, accent)
+    }
+}
+
+/// Renders the app's signature logo: dark badge, crisp power ring arc in
+/// `pal.accent_ui`, and centered charge bolt silhouette.
+pub fn paint_app_logo(mut ctx: ui.canvas.Ctx, pal: Palette) {
+    let w = ctx.bounds.w
+    let h = ctx.bounds.h
+    let cx = w * 0.5
+    let cy = h * 0.5
+    let r = (if w < h { w } else { h }) * 0.40
+    let center = ui.canvas.Pt.new(cx, cy)
+
+    ctx.ring(center, r, 0.0, TAU, 1.0, ui.canvas.StrokeStyle { width: 3.4, ink: pal.track })
+    ctx.ring(center, r, -1.047, -1.047 + 5.06, 1.0, ui.canvas.StrokeStyle { width: 3.6, ink: pal.accent_ui })
+
+    // Stylized charge bolt
+    let p0 = ui.canvas.Pt.new(cx + r * 0.16, cy - r * 0.56)
+    let p1 = ui.canvas.Pt.new(cx - r * 0.34, cy + r * 0.06)
+    let p2 = ui.canvas.Pt.new(cx + r * 0.04, cy + r * 0.06)
+    let p3 = ui.canvas.Pt.new(cx - r * 0.16, cy + r * 0.58)
+    let p4 = ui.canvas.Pt.new(cx + r * 0.34, cy - r * 0.06)
+    let p5 = ui.canvas.Pt.new(cx - r * 0.04, cy - r * 0.06)
+    ctx.tri_solid(p0, p1, p2, pal.text_primary, 0)
+    ctx.tri_solid(p2, p3, p4, pal.text_primary, 0)
+    ctx.tri_solid(p0, p2, p4, pal.text_primary, 0)
+    ctx.tri_solid(p0, p5, p1, pal.text_primary, 0)
+}
+
+/// Renders the device indicator inside Blood's GPU canvas matching the user's
+/// selected visualization style (Ring, Bar, or Percent).
+pub fn paint_device_indicator(
+    mut ctx: ui.canvas.Ctx,
+    kind: DeviceKind,
+    reading: DeviceReading,
+    style: TrayStyle,
+    accent: ui.Color,
+    fg: ui.Color,
+    track: ui.Color,
+) {
+    let w = ctx.bounds.w
+    let h = ctx.bounds.h
+    let cx = w * 0.5
+    let cy = h * 0.5
+    let ratio = if reading.conn is .Connected && reading.percent > 0 {
+        let p = if reading.percent > 100 { 100 } else { reading.percent }
+        p.to_f32() / 100.0
+    } else {
+        0.0
+    }
+
+    match style {
+        .Ring => {
+            let r = (if w < h { w } else { h }) * 0.42
+            let center = ui.canvas.Pt.new(cx, cy)
+            ctx.ring(center, r, START_TOP, START_TOP + TAU, 1.0, ui.canvas.StrokeStyle { width: 3.2, ink: track })
+            if ratio > 0.0 {
+                ctx.ring(center, r, START_TOP, START_TOP + TAU, ratio, ui.canvas.StrokeStyle { width: 3.4, ink: accent })
+            }
+            let ico_ink = if kind is .Keyboard { fg } else { accent }
+            draw_device_glyph(mut ctx, kind, cx, cy, r / 26.0, ico_ink, accent)
+        }
+        .Bar => {
+            draw_device_glyph(mut ctx, kind, cx, cy - h * 0.12, 0.92, fg, accent)
+            let bx = w * 0.14
+            let bw = w * 0.72
+            let bh = 7.0
+            let by = h - 13.0
+            fill_rect(mut ctx, bx, by, bw, bh, track)
+            if ratio > 0.0 {
+                fill_rect(mut ctx, bx, by, bw * ratio, bh, accent)
+            }
+            fill_rect(mut ctx, bx + bw + 1.5, by + 2.0, 2.5, bh - 4.0, track)
+        }
+        .Percent => {
+            draw_device_glyph(mut ctx, kind, cx, cy, 1.05, fg, accent)
+        }
+    }
+}
+
+/// Crisp horizontal battery level bar whose fill ALWAYS matches the device's
+/// exact ring/accent color (no inverted warning/danger mismatch).
+pub fn paint_level_bar(
+    mut ctx: ui.canvas.Ctx,
+    reading: DeviceReading,
+    accent: ui.Color,
+    track: ui.Color,
+) {
+    let w = ctx.bounds.w
+    let h = ctx.bounds.h
+    if w < 10.0 || h < 2.0 {
+        return
+    }
+    fill_rect(mut ctx, 0.0, 0.0, w, h, track)
+    if reading.conn is .Connected && reading.percent > 0 {
+        let p = if reading.percent > 100 { 100 } else { reading.percent }
+        let fw = w * (p.to_f32() / 100.0)
+        fill_rect(mut ctx, 0.0, 0.0, fw, h, accent)
+    }
+}
+
+/// Renders a crisp historical battery usage area + line chart with horizontal
+/// 0/50/100 gridlines and a threshold reference line.
+pub fn paint_history_chart(
+    mut ctx: ui.canvas.Ctx,
+    hist: [HistoryPoint],
+    now_s: i64,
+    range_s: i64,
+    threshold_pct: i32,
+    accent: ui.Color,
+    pal: Palette,
+) {
+    let w = ctx.bounds.w
+    let h = ctx.bounds.h
+    if w < 40.0 || h < 24.0 {
+        return
+    }
+
+    let pad_x = 6.0
+    let pad_y = 6.0
+    let cw = w - pad_x * 2.0
+    let ch = h - pad_y * 2.0
+    let t_start = now_s - range_s
+    let span = if range_s > 0 { range_s.to_f32() } else { 1.0 }
+
+    // Reference gridlines at 0%, 50%, 100%
+    let grid_st = ui.canvas.StrokeStyle { width: 1.0, ink: pal.grid }
+    ctx.line(ui.canvas.Pt.new(pad_x, pad_y), ui.canvas.Pt.new(pad_x + cw, pad_y), grid_st)
+    ctx.line(ui.canvas.Pt.new(pad_x, pad_y + ch * 0.5), ui.canvas.Pt.new(pad_x + cw, pad_y + ch * 0.5), grid_st)
+    ctx.line(ui.canvas.Pt.new(pad_x, pad_y + ch), ui.canvas.Pt.new(pad_x + cw, pad_y + ch), grid_st)
+
+    // Threshold reference line (dashed subtle crimson)
+    let thr_y = pad_y + ch * (1.0 - clamp_threshold(threshold_pct).to_f32() / 100.0)
+    let thr_st = ui.canvas.StrokeStyle {
+        width: 1.2,
+        ink: pal.danger.with_alpha(0.55),
+        dash_period: 6.0,
+        dash_duty: 0.55,
+    }
+    ctx.line(ui.canvas.Pt.new(pad_x, thr_y), ui.canvas.Pt.new(pad_x + cw, thr_y), thr_st)
+
+    let pts = filter_history(hist, now_s, range_s)
+    let n = pts.len()
+    if n == 0 {
+        return
+    }
+
+    let area_ink = accent.with_alpha(if pal.is_dark { 0.16 } else { 0.14 })
+    let line_st = ui.canvas.StrokeStyle { width: 2.2, ink: accent }
+
+    if n == 1 {
+        let px = pad_x + cw * 0.5
+        let py = pad_y + ch * (1.0 - pts[0].pct.to_f32() / 100.0)
+        fill_rect(mut ctx, px - 3.5, py - 3.5, 7.0, 7.0, accent)
+        return
+    }
+
+    for i in 0..(n - 1) {
+        let x0 = pad_x + cw * ((pts[i].ts - t_start).to_f32() / span)
+        let y0 = pad_y + ch * (1.0 - pts[i].pct.to_f32() / 100.0)
+        let x1 = pad_x + cw * ((pts[i + 1].ts - t_start).to_f32() / span)
+        let y1 = pad_y + ch * (1.0 - pts[i + 1].pct.to_f32() / 100.0)
+        let yb = pad_y + ch
+
+        let a = ui.canvas.Pt.new(x0, y0)
+        let b = ui.canvas.Pt.new(x1, y1)
+        let b0 = ui.canvas.Pt.new(x0, yb)
+        let b1 = ui.canvas.Pt.new(x1, yb)
+        ctx.tri_solid(a, b, b1, area_ink, 0)
+        ctx.tri_solid(a, b1, b0, area_ink, 0)
+        ctx.line(a, b, line_st)
+    }
+
+    // Highlight latest reading dot
+    let last = pts[n - 1]
+    let lx = pad_x + cw * ((last.ts - t_start).to_f32() / span)
+    let ly = pad_y + ch * (1.0 - last.pct.to_f32() / 100.0)
+    fill_rect(mut ctx, lx - 3.2, ly - 3.2, 6.4, 6.4, accent)
+}

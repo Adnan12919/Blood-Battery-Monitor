@@ -1,0 +1,75 @@
+namespace battery_monitor
+
+test "decodes real captured HyperX Cloud Stinger 2 Wireless frame" {
+    // Real packet captured from 03F0:0D93: 06 FF BB 02 00 0F 2C 46 ...
+    let rx: Vec<u8> = [
+        0x06, 0xFF, 0xBB, 0x02, 0x00, 0x0F, 0x2C, 0x46,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x01, 0xA1,
+    ]
+    let r = decode_hyperx_frame(rx, 20, 1700000000)
+    assert r.conn is .Connected
+    assert r.transport is .UsbHid
+    assert r.percent == 70
+    assert r.voltage_mv == 3884
+    assert r.charging
+    assert !r.full
+}
+
+test "HyperX treats all-zero payload as disconnected and rejects out-of-range bytes" {
+    let asleep: Vec<u8> = [0x06, 0xFF, 0xBB, 0x02, 0x00, 0x00, 0x00, 0x00]
+    assert decode_hyperx_frame(asleep, 8, 100).conn is .Disconnected
+
+    let bogus: Vec<u8> = [0x06, 0xFF, 0xBB, 0x02, 0x00, 0x0F, 0x00, 0xFE]
+    assert decode_hyperx_frame(bogus, 8, 100).conn is .Unavailable
+}
+
+test "decodes real captured Logitech G305 HID++ 2.0 frame" {
+    // Real packet captured from 046D:C53F: 11 01 05 0F 5A 32 00 ...
+    let rx: Vec<u8> = [0x11, 0x01, 0x05, 0x0F, 0x5A, 0x32, 0x00]
+    let r = decode_logitech_frame(rx, 7, 1700000000)
+    assert r.conn is .Connected
+    assert r.percent == 90
+    assert !r.charging
+
+    // Charging status code 1
+    let chg: Vec<u8> = [0x11, 0x01, 0x05, 0x0F, 0x42, 0x32, 0x01]
+    assert decode_logitech_frame(chg, 7, 1700000000).charging
+
+    // HID++ error reply 0xFF
+    let err: Vec<u8> = [0x11, 0x01, 0xFF, 0x05, 0x00, 0x08, 0x00]
+    assert decode_logitech_frame(err, 7, 1700000000).conn is .Unavailable
+}
+
+test "decodes real captured AULA F75 frame and validates checksum" {
+    // Real packet captured from 3554:FA09: 13 4A 01 00 02 55 01 ... B6
+    let rx: Vec<u8> = [
+        0x13, 0x4A, 0x01, 0x00, 0x02, 0x55, 0x01, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0xB6,
+    ]
+    let r = decode_aula_frame(rx, 20, 1700000000)
+    assert r.conn is .Connected
+    assert r.percent == 85
+    assert !r.charging
+
+    // Corrupt checksum must be rejected rather than showing fabricated data
+    let bad: Vec<u8> = [
+        0x13, 0x4A, 0x01, 0x00, 0x02, 0x55, 0x01, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0xB7,
+    ]
+    assert decode_aula_frame(bad, 20, 1700000000).conn is .Unavailable
+}
+
+test "Bluetooth fallback activates only when USB HID is absent" {
+    let empty: Vec<u8> = []
+    let r = decode_device_capture(.Keyboard, empty, -1, 64, 1700000000)
+    assert r.conn is .Connected
+    assert r.transport is .Bluetooth
+    assert r.percent == 64
+
+    let none = decode_device_capture(.Keyboard, empty, -1, -1, 1700000000)
+    assert none.conn is .Disconnected
+    assert format_pct_text(none) == "--"
+}

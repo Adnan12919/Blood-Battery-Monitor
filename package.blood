@@ -1,0 +1,59 @@
+Package {
+    name: "battery_monitor"
+    version: "1.0.0"
+    entry: "battery_monitor.main"
+    deps: [
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] },
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true },
+    ]
+    ffi: Ffi {
+        symbols: [
+            "bm_init",
+            "bm_shutdown",
+            "bm_set_main_hwnd",
+            "bm_set_overlay_hwnd",
+            "bm_worker_set_config",
+            "bm_request_refresh",
+            "bm_get_snapshot_gen",
+            "bm_get_raw_frame",
+            "bm_get_raw_timestamp",
+            "bm_get_raw_bt_percent",
+            "bm_get_last_error",
+            "bm_tray_update",
+            "bm_tray_reorder",
+            "bm_set_strip_appearance",
+            "bm_get_strip_offset_px",
+            "bm_set_hotkeys_enabled",
+            "bm_play_alert_sound",
+            "bm_open_folder",
+            "bm_get_mic_muted",
+            "bm_toggle_mic_mute",
+            "bm_update_game_overlay",
+            "bm_notify_low",
+            "bm_poll_action",
+            "bm_get_hover_device",
+            "bm_get_hover_anchor",
+            "bm_window_show",
+            "bm_window_hide",
+            "bm_position_overlay",
+            "bm_set_window_icon",
+            "bm_get_windows_light_theme",
+            "bm_get_startup_enabled",
+            "bm_set_startup_enabled",
+            "bm_get_unix_time",
+            "bm_get_uptime_ms",
+            "bm_is_cursor_over_hwnd",
+            "bm_get_work_area",
+        ]
+        windows: Link {
+            c_sources: ["native/win32_bridge.c"]
+            libs: ["hid", "setupapi", "gdi32", "user32", "shell32", "advapi32", "ole32", "kernel32"]
+            ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"]
+        }
+    }
+    windows: Windows {
+        icon: "assets/app.ico"
+        product: "Bloody Battery Monitor"
+        description: "Lightweight native Windows peripheral battery monitor built with BloodLang"
+    }
+}

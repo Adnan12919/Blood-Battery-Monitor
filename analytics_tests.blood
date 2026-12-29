@@ -1,0 +1,67 @@
+namespace battery_monitor
+
+test "estimates remaining discharge time from linear slope" {
+    let hist: Vec<HistoryPoint> = [
+        HistoryPoint { ts: 1000, pct: 80 },
+        HistoryPoint { ts: 4600, pct: 70 },
+        HistoryPoint { ts: 8200, pct: 60 },
+    ]
+    let cur = DeviceReading { conn: .Connected, percent: 60, timestamp_s: 8200 }
+    let a = compute_analytics(hist, cur, 8200, 21600)
+    assert a.sample_count == 3
+    assert a.min_pct == 60
+    assert a.max_pct == 80
+    assert a.avg_pct == 70
+    assert a.has_rate
+    assert a.has_eta
+    // 10% per hour -> 60% remaining = ~360 minutes
+    assert a.eta_minutes >= 355 && a.eta_minutes <= 365
+}
+
+test "estimates charging time to full on positive slope" {
+    let hist: Vec<HistoryPoint> = [
+        HistoryPoint { ts: 1000, pct: 40, charging: true },
+        HistoryPoint { ts: 4600, pct: 60, charging: true },
+    ]
+    let cur = DeviceReading { conn: .Connected, percent: 60, charging: true, timestamp_s: 4600 }
+    let a = compute_analytics(hist, cur, 4600, 21600)
+    assert a.has_rate
+    assert a.has_eta
+    // 20% per hour -> 40% to full = ~120 minutes
+    assert a.eta_minutes >= 115 && a.eta_minutes <= 125
+}
+
+test "never fabricates ETA when data is insufficient" {
+    let hist: Vec<HistoryPoint> = [HistoryPoint { ts: 1000, pct: 80 }]
+    let cur = DeviceReading { conn: .Connected, percent: 80, timestamp_s: 1000 }
+    let a = compute_analytics(hist, cur, 1000, 3600)
+    assert !a.has_rate
+    assert !a.has_eta
+    assert format_eta_text(a, cur) == "Gathering discharge data"
+}
+
+test "history prunes samples outside retention window" {
+    let hist: Vec<HistoryPoint> = [
+        HistoryPoint { ts: 100, pct: 90 },
+        HistoryPoint { ts: 5000, pct: 85 },
+        HistoryPoint { ts: 9000, pct: 80 },
+    ]
+    prune_history(mut hist, 9000, 5000)
+    assert hist.len() == 2
+    assert hist[0].ts == 5000
+}
+
+test "formats battery delta across graph window" {
+    let hist: Vec<HistoryPoint> = [
+        HistoryPoint { ts: 1000, pct: 85 },
+        HistoryPoint { ts: 4600, pct: 73 },
+    ]
+    assert format_delta_text(hist, 4600, 21600) == "-12%"
+    let rising: Vec<HistoryPoint> = [
+        HistoryPoint { ts: 1000, pct: 50, charging: true },
+        HistoryPoint { ts: 4600, pct: 68, charging: true },
+    ]
+    assert format_delta_text(rising, 4600, 21600) == "+18%"
+    let empty: Vec<HistoryPoint> = []
+    assert format_delta_text(empty, 4600, 21600) == "Collecting..."
+}
